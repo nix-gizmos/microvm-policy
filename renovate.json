@@ -78,6 +78,17 @@
         "DeterminateSystems/nix-installer-action"
       ],
       "extractVersion": "^(?<version>v\\d+)$"
+    },
+    {
+      "description": "Forgejo action pins (and the job images a workflow names) are CI, so their commits are ci(deps), not chore(deps). A push whose commits since the last release are all `ci` releases nothing (website-kit's next-version, scripts/release.sh), so an action bump no longer cuts a release. As chore(deps) every one did: static-http released for nothing but actions/airlock pins, and each of its releases rebuilds every image built on it; an action that pins its own releases bumped itself in a loop (2026-11-28). matchFileNames leaves an action.yml's nested pins chore(deps): in an action repo they change what the action ships.",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchFileNames": [
+        ".forgejo/workflows/**",
+        ".github/workflows/**"
+      ],
+      "semanticCommitType": "ci"
     }
   ],
   "customManagers": [
