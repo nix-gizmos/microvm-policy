@@ -23,7 +23,9 @@ needs — stays in the consumer.
   `expires_at`; a missing or expired file refuses the request), upstream-proxy
   chaining, and a one-line-per-decision JSONL audit log. Modes: `enforce`
   (deny off-allowlist) and `log` (allow but audit as `would_deny` — the
-  "shadow" rung). Per endpoint, an optional session budget (see below).
+  "shadow" rung); the host's own addresses are refused in both
+  (`host_local`, see below). Per endpoint, an optional session budget (see
+  below).
 - **`egress-report.sh`** — host-side pcap summariser and live allowlist
   matcher, for observe-only monitoring, and a verdict over the proxy's audit
   log for sealed runs (`packages.egress-report`).
@@ -118,6 +120,35 @@ For a complete consumer, see
 `common.txt`, and its launcher seals the VM's netdev and runs `egress-proxy`
 and `egress-report` on the host.
 
+### The host's own addresses: `host_local`
+
+The proxy runs on the host, so whatever it connects to, it connects to from
+the host. It never connects to the host's own addresses, in either mode — the
+allowlist cannot grant them, and the shadow rung does not relax it:
+
+- loopback `127.0.0.0/8` and `::1`; unspecified `0.0.0.0` (with the rest of
+  `0.0.0.0/8`) and `::`; link-local `169.254.0.0/16` — the cloud metadata
+  service at `169.254.169.254` among them — and `fe80::/10`; and the
+  IPv4-mapped IPv6 forms of all of these.
+- The address checked is the one actually dialed, at connect time, after
+  resolution: an IP literal, a name that resolves there, and a name whose
+  resolution changes after the allowlist check (DNS rebinding) are refused
+  alike. That holds for `CONNECT` tunnels, plain-HTTP forwarding and the
+  reverse-proxied endpoints' upstreams.
+- `localhost`, names below it, and IP literals — the legacy IPv4 forms too
+  (`127.1`, `2130706433`) — are refused before the allowlist is consulted.
+- With an upstream proxy in the host environment (`HTTPS_PROXY`), that proxy
+  resolves and connects, and may itself listen on loopback (cntlm, px) — the
+  leg to it is not refused. The target is checked before `CONNECT` goes
+  upstream: literals and `localhost` as above, and a name that resolves to a
+  host-local address on this host (best effort: the upstream may resolve
+  differently, and a name this host cannot resolve is left to it).
+
+A refusal answers **403** and is audited with its own decision, `host_local`,
+not as an allowlist `deny`. Private ranges (`10/8`, `172.16/12`,
+`192.168/16`, `fc00::/7`) are not host-local: intranet hosts are legitimate
+allowlist entries.
+
 ### Session budget for a model-API endpoint
 
 An endpoint can cap what one proxy process — one session — spends on it, and
@@ -182,7 +213,7 @@ endpoint (`kind: api`, `decision: allow`). An allowed tunnel counts against
 it as much as a denied one — the point is that nothing else was reached —
 and so do a denied API path, a shadow-mode `would_deny`, and a request
 refused past its budget (`over_budget`): the run did not finish within what it
-was given.
+was given. So does a refused host-local destination (`host_local`).
 
 | Exit | Meaning | Output |
 |------|---------|--------|
@@ -200,7 +231,8 @@ A log that cannot be read is never clean: an audit run should treat 65 and
 summariser against a synthesised capture and its verdict against synthesised
 audit logs, a multi-node `nixosTest` (`egress-integration`) that drives the
 real proxy — reverse-proxy strip/inject, path allowlist, `CONNECT` allow/deny
-with port grants, upstream-proxy chaining, a session budget, and `verdict` on
+with port grants, host-local refusal in both modes, upstream-proxy chaining,
+a session budget, and `verdict` on
 its real log —
 across four VMs, and one (`guest-pod-network`) that
 runs the guest module without slirp: policy as instance data, the proxy

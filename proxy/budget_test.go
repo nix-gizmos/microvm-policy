@@ -33,7 +33,10 @@ func newMeteredProxy(t *testing.T, mode string, ep *Endpoint) (*httptest.Server,
 		endpoints: []*Endpoint{ep},
 		audit:     slog.New(slog.NewJSONHandler(audit, nil)),
 		transport: http.DefaultTransport,
-		usageFile: usage,
+		// The backends here listen on loopback; hostlocal_test.go turns the
+		// refusal back on.
+		allowHostLocal: true,
+		usageFile:      usage,
 	}
 	p.writeUsage()
 	ts := httptest.NewServer(p)
