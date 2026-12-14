@@ -93,6 +93,22 @@ type Endpoint struct {
 	// are refused (403) and audited as over_budget, in both modes — a budget
 	// is a spending limit, not an egress rule the shadow rung would relax.
 	Budget *Budget `json:"budget"`
+	// Tunnel says whether a CONNECT tunnel may reach this endpoint's
+	// upstream host, where the guest could use a credential of its own,
+	// outside the rules and the budget: "closed" refuses CONNECT (and
+	// plain-HTTP forwarding) to the upstream's exact host on every port —
+	// subdomains are not affected, and in log mode it is forwarded and
+	// audited would_deny — while "open" leaves it to the allowlist.
+	//
+	// Absent means "open". That deviates from the "closed" default proposed
+	// for user-defined endpoints in microvm-policy#23, on purpose: the
+	// default is the consumer's to choose, per endpoint, and configs written
+	// before the field existed keep their meaning. agent-vm, which generates
+	// this config, sets "closed" for the endpoints a user defines and "open"
+	// for the built-in model endpoints, whose hosts Claude Code also calls
+	// through the tunnel (feature flags, telemetry, mcp-proxy; see
+	// microvm-policy#14).
+	Tunnel string `json:"tunnel"`
 
 	upstreamURL *url.URL
 	meter       meter
@@ -240,17 +256,16 @@ func (ep *Endpoint) init() error {
 		return fmt.Errorf("upstream must be an origin like https://api.example.com, got %q", ep.Upstream)
 	}
 	ep.upstreamURL = u
-	if err := ep.initHeader(); err != nil {
-		return err
-	}
-	if err := validateAllowedPaths(ep.AllowedPaths); err != nil {
-		return err
-	}
-	if err := ep.initBudget(); err != nil {
-		return err
-	}
-	if err := ep.initKeyFile(); err != nil {
-		return err
+	for _, check := range []func() error{
+		ep.initHeader,
+		ep.initTunnel,
+		func() error { return validateAllowedPaths(ep.AllowedPaths) },
+		ep.initBudget,
+		ep.initKeyFile,
+	} {
+		if err := check(); err != nil {
+			return err
+		}
 	}
 	if ep.KeyEnv != "" {
 		ep.key = os.Getenv(ep.KeyEnv)
@@ -328,4 +343,23 @@ func basicUserError(u string) error {
 		return fmt.Errorf("authScheme \"basic\" needs authUser, a user name without a colon, got %q", u)
 	}
 	return nil
+}
+
+// Endpoint.Tunnel's values; absent is tunnelOpen.
+const (
+	tunnelOpen   = "open"
+	tunnelClosed = "closed"
+)
+
+func (ep *Endpoint) initTunnel() error {
+	if ep.Tunnel != "" && ep.Tunnel != tunnelOpen && ep.Tunnel != tunnelClosed {
+		return fmt.Errorf("tunnel must be \"closed\", \"open\" or absent (open), got %q", ep.Tunnel)
+	}
+	return nil
+}
+
+// closesHost reports whether a tunnel to host would bypass this endpoint:
+// its tunnel is closed and host is the upstream's own, exactly.
+func (ep *Endpoint) closesHost(host string) bool {
+	return ep.Tunnel == tunnelClosed && normalizeHost(host) == normalizeHost(ep.upstreamURL.Hostname())
 }

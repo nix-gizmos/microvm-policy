@@ -92,26 +92,55 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	http.Error(w, "egress-proxy: unknown path "+r.URL.Path+" — reverse-proxied endpoints are "+strings.Join(prefixes, ", "), http.StatusNotFound)
 }
 
+// admitHost decides a request for host:port that bypasses the endpoints (a
+// CONNECT tunnel, a plain-HTTP forward), audits the decision and answers a
+// denial; it reports whether the request may go on. A target that is not
+// plain ASCII (400) and a host-local one are refused first, in BOTH modes:
+// no allowlist entry grants them. Then the allowlist decides, except for
+// the host of an endpoint whose tunnel is closed: there the guest could use
+// a credential of its own, outside the endpoint's rules and budget, so it
+// is refused on every port — or, in log mode, forwarded and audited
+// would_deny.
+func (p *Proxy) admitHost(w http.ResponseWriter, kind, host string, port int, pathStr, what string) bool {
+	if !asciiTarget(host) {
+		p.log(kind, host, port, pathStr, "deny")
+		http.Error(w, nonASCIIMsg(what, host), http.StatusBadRequest)
+		return false
+	}
+	if p.hostLocalTarget(host) {
+		p.log(kind, host, port, pathStr, "host_local")
+		http.Error(w, hostLocalMsg(what, host), http.StatusForbidden)
+		return false
+	}
+	closedBy := p.closingEndpoint(host)
+	decision := p.decide(closedBy == nil && p.allow.Allowed(host, port))
+	p.log(kind, host, port, pathStr, decision)
+	if decision != "deny" {
+		return true
+	}
+	msg := denyMsg(what, host)
+	if closedBy != nil {
+		msg = fmt.Sprintf("egress-proxy: %s denied: %s is the upstream of the credentialed endpoint at %s on this proxy, and its tunnel is closed — send the request there, where the endpoint's rules apply", what, host, closedBy.Prefix)
+	}
+	http.Error(w, msg, http.StatusForbidden)
+	return false
+}
+
+// closingEndpoint is the endpoint whose closed tunnel covers host, or nil.
+func (p *Proxy) closingEndpoint(host string) *Endpoint {
+	for _, ep := range p.endpoints {
+		if ep.closesHost(host) {
+			return ep
+		}
+	}
+	return nil
+}
+
 // --- opaque CONNECT tunnel, never decrypted ---
 
 func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 	host, port := splitHostPort(r.Host, 443)
-	// ⛔ Refused in BOTH modes: judged as sent, or not at all.
-	if !asciiTarget(host) {
-		p.log("connect", host, port, "", "deny")
-		http.Error(w, nonASCIIMsg("CONNECT "+r.Host, host), http.StatusBadRequest)
-		return
-	}
-	// ⛔ Refused in BOTH modes, before the allowlist: no entry grants it.
-	if p.hostLocalTarget(host) {
-		p.log("connect", host, port, "", "host_local")
-		http.Error(w, hostLocalMsg("CONNECT "+r.Host, host), http.StatusForbidden)
-		return
-	}
-	decision := p.decide(p.allow.Allowed(host, port))
-	p.log("connect", host, port, "", decision)
-	if decision == "deny" {
-		http.Error(w, denyMsg("CONNECT "+r.Host, host), http.StatusForbidden)
+	if !p.admitHost(w, "connect", host, port, "", "CONNECT "+r.Host) {
 		return
 	}
 	upstream, err := p.dialContext(r.Context(), host, port)
@@ -377,22 +406,7 @@ func notSent(err error) bool {
 
 func (p *Proxy) serveForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	host, port := splitHostPort(r.URL.Host, 80)
-	// ⛔ Refused in BOTH modes: judged as sent, or not at all.
-	if !asciiTarget(host) {
-		p.log("http", host, port, r.URL.Path, "deny")
-		http.Error(w, nonASCIIMsg(r.Method+" "+r.URL.String(), host), http.StatusBadRequest)
-		return
-	}
-	// ⛔ Refused in BOTH modes, before the allowlist: no entry grants it.
-	if p.hostLocalTarget(host) {
-		p.log("http", host, port, r.URL.Path, "host_local")
-		http.Error(w, hostLocalMsg(r.Method+" "+r.URL.String(), host), http.StatusForbidden)
-		return
-	}
-	decision := p.decide(p.allow.Allowed(host, port))
-	p.log("http", host, port, r.URL.Path, decision)
-	if decision == "deny" {
-		http.Error(w, denyMsg(r.Method+" "+r.URL.String(), host), http.StatusForbidden)
+	if !p.admitHost(w, "http", host, port, r.URL.Path, r.Method+" "+r.URL.String()) {
 		return
 	}
 	out := r.Clone(r.Context())

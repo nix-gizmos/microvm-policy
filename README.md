@@ -222,6 +222,25 @@ the form:
   "allowedPaths": ["GET /team/app.git/info/refs", "POST /team/app.git/git-upload-pack$"] }
 ```
 
+### Bypassing an endpoint through a tunnel: `tunnel`
+
+An endpoint whose upstream host is also allowlisted can be bypassed: a
+`CONNECT` tunnel to the host, with a credential the guest holds itself,
+reaches every path, outside the rules and the budget. `"tunnel": "closed"`
+refuses `CONNECT` — and plain-HTTP forwarding — to the upstream's **exact
+host, on every port** (22 included), whatever the allowlist says. Subdomains
+are not affected: closing `github.com` leaves `api.github.com` alone, which a
+host deny entry (it covers subdomains, as allowlist entries do) cannot do. In `log`
+mode such a tunnel is forwarded and audited `would_deny`. `"open"` leaves the
+host to the allowlist: the endpoint is then bypassable.
+
+**Absent means `open`.** The proxy keeps configs written before the field
+existed as they were, and leaves the default to whoever generates the config.
+agent-vm sets `closed` for the endpoints a user defines, and `open` for the
+built-in model endpoints: Claude Code also calls `api.anthropic.com` through
+the tunnel (feature flags, telemetry, mcp-proxy), so closing it breaks Claude
+until those calls go through the endpoint (microvm-policy#14).
+
 ### Session budget for a model-API endpoint
 
 An endpoint can cap what one proxy process — one session — spends on it, and
