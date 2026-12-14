@@ -1,8 +1,8 @@
 # What a login waits for: the layer's guest units that must finish before the
-# workload starts — egress-seal, work-ephemeral, workspace-guard, and the proxy
-# environment when it is on — are ordered before
-# systemd-user-sessions.service, which every login waits for, on whatever
-# terminal it runs.
+# workload starts — egress-seal, host-loopback-probe, work-ephemeral,
+# workspace-guard, and the proxy environment when it is on — are ordered
+# before systemd-user-sessions.service, which every login waits for, on
+# whatever terminal it runs.
 #
 # They used to name getty@hvc0.service, which is one consumer's terminal and
 # not even its getty: the console's comes from systemd-getty-generator as
@@ -43,7 +43,7 @@ let
     let
       services = config.systemd.services;
       beforeOf = s: services.${s}.before or [ ];
-      wanted = [ "egress-seal" "work-ephemeral" "workspace-guard" ]
+      wanted = [ "egress-seal" "host-loopback-probe" "work-ephemeral" "workspace-guard" ]
         ++ lib.optional config.microvmPolicy.egress.proxyEnvironment "egress-proxy-env";
     in
     map (s: {

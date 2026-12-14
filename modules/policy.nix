@@ -26,11 +26,12 @@ in
       default = "/home/agent/.microvm-env";
       description = ''
         File carrying the session's policy knobs (EGRESS_POLICY,
-        EGRESS_PROXY_ADDR, WORKSPACE_MODE, WORKSPACE_GUARD), one KEY=value
-        per line. A microvm.nix launcher writes it before boot; a guest on a
-        platform that owns the hypervisor gets it from its instance data (see
-        stateAfter). The guest services read it; it must not be writable from
-        inside the guest by the workload.
+        EGRESS_PROXY_ADDR, EGRESS_SEAL_PROBE, HOST_LOOPBACK_PROBE,
+        WORKSPACE_MODE, WORKSPACE_GUARD), one KEY=value per line. A microvm.nix
+        launcher writes it before boot; a guest on a platform that owns the
+        hypervisor gets it from its instance data (see stateAfter). The guest
+        services read it; it must not be writable from inside the guest by the
+        workload.
       '';
     };
     stateAfter = lib.mkOption {
@@ -40,11 +41,11 @@ in
       example = [ "cloud-init.service" ];
       description = ''
         systemd units that make stateFile available. The services that read
-        it (egress-seal, work-ephemeral, workspace-guard) are ordered after
-        them. The default is the agent home's mount, where a microvm.nix
-        launcher puts the file; a guest that receives its policy as instance
-        data names the unit that writes it, e.g. cloud-init.service for
-        cloud-init's write_files.
+        it (egress-seal, host-loopback-probe, work-ephemeral, workspace-guard)
+        are ordered after them. The default is the agent home's mount, where
+        a microvm.nix launcher puts the file; a guest that receives its policy
+        as instance data names the unit that writes it, e.g.
+        cloud-init.service for cloud-init's write_files.
       '';
     };
     workspaceDir = lib.mkOption {
