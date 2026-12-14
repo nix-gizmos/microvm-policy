@@ -105,6 +105,9 @@ func TestConnectClosedShadowForwards(t *testing.T) {
 
 func TestForwardHTTPToClosedEndpointHost(t *testing.T) {
 	_, _, host, allow := closedTargets(t)
+	// Port 80 on the allowlist: the closed tunnel must be the only reason
+	// for the 403.
+	allow += net.JoinHostPort(host, "80") + "\n"
 	ts, _ := newTestProxy(t, "enforce", allow, []*Endpoint{closedEndpoint(t, "http://"+host+":1", tunnelClosed)})
 	proxyURL, _ := url.Parse(ts.URL)
 	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
@@ -112,8 +115,12 @@ func TestForwardHTTPToClosedEndpointHost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	body, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("forward = %d, want 403", resp.StatusCode)
+	}
+	if !strings.Contains(string(body), "tunnel is closed") {
+		t.Errorf("denial must name the closed tunnel: %q", body)
 	}
 }
