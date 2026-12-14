@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -93,26 +92,55 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	http.Error(w, "egress-proxy: unknown path "+r.URL.Path+" — reverse-proxied endpoints are "+strings.Join(prefixes, ", "), http.StatusNotFound)
 }
 
+// admitHost decides a request for host:port that bypasses the endpoints (a
+// CONNECT tunnel, a plain-HTTP forward), audits the decision and answers a
+// denial; it reports whether the request may go on. A target that is not
+// plain ASCII (400) and a host-local one are refused first, in BOTH modes:
+// no allowlist entry grants them. Then the allowlist decides, except for
+// the host of an endpoint whose tunnel is closed: there the guest could use
+// a credential of its own, outside the endpoint's rules and budget, so it
+// is refused on every port — or, in log mode, forwarded and audited
+// would_deny.
+func (p *Proxy) admitHost(w http.ResponseWriter, kind, host string, port int, pathStr, what string) bool {
+	if !asciiTarget(host) {
+		p.log(kind, host, port, pathStr, "deny")
+		http.Error(w, nonASCIIMsg(what, host), http.StatusBadRequest)
+		return false
+	}
+	if p.hostLocalTarget(host) {
+		p.log(kind, host, port, pathStr, "host_local")
+		http.Error(w, hostLocalMsg(what, host), http.StatusForbidden)
+		return false
+	}
+	closedBy := p.closingEndpoint(host)
+	decision := p.decide(closedBy == nil && p.allow.Allowed(host, port))
+	p.log(kind, host, port, pathStr, decision)
+	if decision != "deny" {
+		return true
+	}
+	msg := denyMsg(what, host)
+	if closedBy != nil {
+		msg = fmt.Sprintf("egress-proxy: %s denied: %s is the upstream of the credentialed endpoint at %s on this proxy, and its tunnel is closed — send the request there, where the endpoint's rules apply", what, host, closedBy.Prefix)
+	}
+	http.Error(w, msg, http.StatusForbidden)
+	return false
+}
+
+// closingEndpoint is the endpoint whose closed tunnel covers host, or nil.
+func (p *Proxy) closingEndpoint(host string) *Endpoint {
+	for _, ep := range p.endpoints {
+		if ep.closesHost(host) {
+			return ep
+		}
+	}
+	return nil
+}
+
 // --- opaque CONNECT tunnel, never decrypted ---
 
 func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 	host, port := splitHostPort(r.Host, 443)
-	// ⛔ Refused in BOTH modes: judged as sent, or not at all.
-	if !asciiTarget(host) {
-		p.log("connect", host, port, "", "deny")
-		http.Error(w, nonASCIIMsg("CONNECT "+r.Host, host), http.StatusBadRequest)
-		return
-	}
-	// ⛔ Refused in BOTH modes, before the allowlist: no entry grants it.
-	if p.hostLocalTarget(host) {
-		p.log("connect", host, port, "", "host_local")
-		http.Error(w, hostLocalMsg("CONNECT "+r.Host, host), http.StatusForbidden)
-		return
-	}
-	decision := p.decide(p.allow.Allowed(host, port))
-	p.log("connect", host, port, "", decision)
-	if decision == "deny" {
-		http.Error(w, denyMsg("CONNECT "+r.Host, host), http.StatusForbidden)
+	if !p.admitHost(w, "connect", host, port, "", "CONNECT "+r.Host) {
 		return
 	}
 	upstream, err := p.dialContext(r.Context(), host, port)
@@ -237,17 +265,23 @@ var credentialHeaders = []string{
 }
 
 func (p *Proxy) serveEndpoint(ep *Endpoint, w http.ResponseWriter, r *http.Request) {
-	// path.Clean defeats /../ hops out of the allowed subtree; the server
-	// hands us the path decoded, so encoded dots are already visible here.
-	rest := path.Clean("/" + strings.TrimPrefix(r.URL.Path, ep.Prefix))
+	// A path the rules would have to be matched against after rewriting is
+	// refused, in both modes: a /../ hop, an encoded slash or dot can mean
+	// one thing here and another upstream. Shadow does not forward it either.
+	rest, err := canonicalPath(r, ep.Prefix)
+	if err != nil {
+		p.log("api", ep.upstreamURL.Host, 0, strings.TrimPrefix(r.URL.EscapedPath(), ep.Prefix), "deny")
+		http.Error(w, fmt.Sprintf("egress-proxy: %s %s refused: %v — send the canonical path", r.Method, r.URL.EscapedPath(), err), http.StatusBadRequest)
+		return
+	}
 	// The budget, once the path is granted: a request it refuses never goes
 	// upstream.
-	decision, refusal := ep.budgetDecision(rest, p.decide(pathAllowed(ep.AllowedPaths, rest)))
+	decision, refusal := ep.budgetDecision(rest, p.decide(pathAllowed(ep.AllowedPaths, r.Method, rest)))
 	p.log("api", ep.upstreamURL.Host, 0, rest, decision)
 	switch decision {
 	case "deny":
 		http.Error(w, fmt.Sprintf(
-			"egress-proxy: %s %s denied: allowed paths on %s are %s — the path allowlist is a capability grant; extend the proxy config if this endpoint is genuinely needed",
+			"egress-proxy: %s %s denied: the rules on %s are %s — the path allowlist is a capability grant; extend the proxy config if this endpoint is genuinely needed",
 			r.Method, rest, ep.upstreamURL.Host, strings.Join(ep.AllowedPaths, ", ")),
 			http.StatusForbidden)
 		return
@@ -271,8 +305,16 @@ func (p *Proxy) serveEndpoint(ep *Endpoint, w http.ResponseWriter, r *http.Reque
 	}
 	// Proxy-directed auth never travels upstream in either mode.
 	out.Header.Del("Proxy-Authorization")
-	if err := ep.injectCredential(out); err != nil {
-		// ⛔ Refused in BOTH modes, and never sent on without a credential:
+	if decision == "would_deny" {
+		// Shadow forwards what the rules do not grant, but the host's
+		// credential goes only where they do: with one that can write, a
+		// shadow run would otherwise hand the agent its full power. The
+		// request goes on without it, and an upstream that needs one
+		// refuses it.
+		ep.withholdCredential(out)
+	} else if err := ep.injectCredential(out); err != nil {
+		// ⛔ A granted request is refused in BOTH modes, and never sent on
+		// without a credential:
 		// with no usable file there is nothing to inject, and falling through
 		// to passthrough would carry the client's own token instead. It never
 		// went upstream, so it spends nothing.
@@ -303,15 +345,34 @@ func (ep *Endpoint) injectCredential(out *http.Request) error {
 	if key == "" {
 		return nil
 	}
-	for _, h := range credentialHeaders {
-		out.Header.Del(h)
-	}
+	ep.stripCredentials(out)
 	if ep.Header == "authorization" {
-		out.Header.Set("Authorization", "Bearer "+key)
+		out.Header.Set("Authorization", ep.authorization(key))
 	} else {
 		out.Header.Set(ep.Header, key) // Set canonicalises the name
 	}
 	return nil
+}
+
+// withholdCredential readies a request the rules do not grant for shadow
+// forwarding: the client's credentials are stripped as for a granted one,
+// and the host's is not added. With no key held (OAuth mode) there is
+// nothing to withhold, and the client's own token passes as it would on a
+// granted path.
+func (ep *Endpoint) withholdCredential(out *http.Request) {
+	if ep.key != "" || ep.KeyFile != "" {
+		ep.stripCredentials(out)
+	}
+}
+
+// stripCredentials removes every credential the client sent: the
+// credential-shaped headers, and the endpoint's own header (a custom one
+// like x-goog-api-key is not among them).
+func (ep *Endpoint) stripCredentials(out *http.Request) {
+	for _, h := range credentialHeaders {
+		out.Header.Del(h)
+	}
+	out.Header.Del(ep.Header)
 }
 
 // forwardMetered sends an admitted request upstream and, on a metered path,
@@ -368,45 +429,11 @@ func notSent(err error) bool {
 	return errors.Is(err, errHostLocal) || (errors.As(err, &op) && op.Op == "dial")
 }
 
-// pathAllowed grants "/v1/messages" and everything below it, but
-// "/v1/messages$" only that exact path: a subtree can hold endpoints the
-// grant never meant, such as /v1/messages/batches, which stores results
-// for later retrieval.
-func pathAllowed(allowed []string, rest string) bool {
-	for _, a := range allowed {
-		if exact, ok := strings.CutSuffix(a, "$"); ok {
-			if rest == exact {
-				return true
-			}
-			continue
-		}
-		if rest == a || strings.HasPrefix(rest, a+"/") {
-			return true
-		}
-	}
-	return false
-}
-
 // --- plain-HTTP forward proxying (absolute-form requests) ---
 
 func (p *Proxy) serveForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	host, port := splitHostPort(r.URL.Host, 80)
-	// ⛔ Refused in BOTH modes: judged as sent, or not at all.
-	if !asciiTarget(host) {
-		p.log("http", host, port, r.URL.Path, "deny")
-		http.Error(w, nonASCIIMsg(r.Method+" "+r.URL.String(), host), http.StatusBadRequest)
-		return
-	}
-	// ⛔ Refused in BOTH modes, before the allowlist: no entry grants it.
-	if p.hostLocalTarget(host) {
-		p.log("http", host, port, r.URL.Path, "host_local")
-		http.Error(w, hostLocalMsg(r.Method+" "+r.URL.String(), host), http.StatusForbidden)
-		return
-	}
-	decision := p.decide(p.allow.Allowed(host, port))
-	p.log("http", host, port, r.URL.Path, decision)
-	if decision == "deny" {
-		http.Error(w, denyMsg(r.Method+" "+r.URL.String(), host), http.StatusForbidden)
+	if !p.admitHost(w, "http", host, port, r.URL.Path, r.Method+" "+r.URL.String()) {
 		return
 	}
 	out := r.Clone(r.Context())

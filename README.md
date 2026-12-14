@@ -16,14 +16,15 @@ needs — stays in the consumer.
 
 - **`proxy/`** — the egress proxy (Go, standard library only). An opaque
   `CONNECT` forward proxy with a host\:port allowlist, a reverse-proxy leg for
-  LLM endpoints that strips client-supplied credentials and injects the key
-  held on the host (path-allowlisted: a grant covers its subtree, or with a
-  trailing `$` only the exact path; no TLS interception) — from an
+  credentialed endpoints (a model API, a git forge, a registry) that strips
+  client-supplied credentials and injects the key held on the host
+  (rule-allowlisted by method and path, see below; no TLS interception) — from an
   environment variable, or from a file a refresher renews (`keyFile`, with an
   `expires_at`; a missing or expired file refuses the request), upstream-proxy
   chaining, and a one-line-per-decision JSONL audit log. Modes: `enforce`
   (deny off-allowlist) and `log` (allow but audit as `would_deny` — the
-  "shadow" rung); the host's own addresses are refused in both
+  "shadow" rung; an endpoint request outside the rules goes upstream without
+  the host's credential); the host's own addresses are refused in both
   (`host_local`, see below). Per endpoint, an optional session budget (see
   below).
 - **`egress-report.sh`** — host-side pcap summariser and live allowlist
@@ -153,6 +154,106 @@ not as an allowlist `deny`. Private ranges (`10/8`, `172.16/12`,
 `192.168/16`, `fc00::/7`) are not host-local: intranet hosts are legitimate
 allowlist entries.
 
+### Endpoint rules: `allowedPaths`
+
+An endpoint admits only the requests its rules grant; everything else is
+denied (403). A rule is an optional method and a path:
+
+```
+rule = [ METHOD whitespace ] /path [ $ ]
+```
+
+- `/v1/messages` grants that path and everything below it; `/v1/messages$`
+  only that exact path.
+- `POST /v1/messages$` grants it for that method only (uppercase, compared
+  exactly: `GET` does not grant `HEAD`). Without a method a rule grants every
+  method, so rules written before methods existed are unchanged.
+- `*` is one whole path segment, never empty, never two: `/team/*/info/refs`
+  admits `/team/app.git/info/refs`, not `/team/info/refs` or
+  `/team/a/b/info/refs`. `/*/*/…` scopes a forge rule to the host, `/team/*/…`
+  to an owner.
+- Matching is case-sensitive. Forgejo resolves owner and repository
+  case-insensitively, so a variant in another case is denied, never admitted
+  outside the grant.
+- A rule must be a clean absolute path below the root (no trailing `/`, no
+  `.` or `..` segments, no `//`, no `%`, `\` or whitespace in the path, `*` only
+  as a whole segment), or the config is refused at load.
+
+Git over smart HTTP, push to one repository (drop the last rule for read-only):
+
+```json
+"allowedPaths": [
+  "GET /team/app.git/info/refs",
+  "POST /team/app.git/git-upload-pack$",
+  "POST /team/app.git/git-receive-pack$"
+]
+```
+
+The request path is matched as the upstream will read it, so it must be
+canonical: one containing `..` or `.` segments, `//`, a trailing `/`, a
+percent-encoded `/`, `\`, `.` or `%`, a backslash or a control character is
+refused with **400** in both modes (audited `deny`; shadow does not forward it
+either) rather than cleaned and matched. Other percent-encodings are decoded,
+matched, and sent upstream as what they decode to. Bodies stream in both
+directions: no buffering and no size limit (a git pack passes), and
+`Expect: 100-continue` works.
+
+**Shadow (`log` mode) forwards everything, but adds the host's credential
+only where the rules allow.** A request the rules do not grant is audited
+`would_deny` and sent upstream with no credential at all: the client's are
+stripped as on a granted request, and the host's is not added — with a
+credential that can write, a shadow run would otherwise hand the agent its
+full power. Such a request usually fails upstream (401): on a model-API
+endpoint, an ungranted path such as the batches now does, where it used to
+be sent with the host's key. It still counts against a `budget`
+(`maxRequests`), and past the budget it is refused (`over_budget`) as in
+`enforce`. With no key held (OAuth mode: no `keyEnv`, no `keyFile`) there is
+nothing to withhold, and the client's own token passes as on a granted path.
+
+### How the credential is sent: `header`, `authScheme`, `authUser`
+
+The key held on the host (`keyEnv` or `keyFile`) replaces whatever
+credential the client sent: `Authorization`, `X-Api-Key`, `Cookie` and
+`Proxy-Authorization` are stripped before it is added. `header` names where
+it goes. Any header but `authorization` carries the key as it is
+(`x-api-key`, `x-goog-api-key`, …). For `authorization`, `authScheme` picks
+the form:
+
+| `authScheme` | Sent | For |
+|--------------|------|-----|
+| `bearer` (default) | `Authorization: Bearer <key>` | OpenAI, most APIs |
+| `basic` | `Authorization: Basic base64(<authUser>:<key>)` | git over HTTPS: GitHub (`authUser: "x-access-token"`), Forgejo (the account name) |
+| `token` | `Authorization: token <key>` | the Gitea/Forgejo API |
+
+`authUser` is required with `basic` and refused otherwise; `authScheme` and
+`authUser` are refused on any header but `authorization`.
+
+```json
+{ "prefix": "/forge", "upstream": "https://forgejo.example",
+  "keyEnv": "FORGE_TOKEN", "header": "authorization",
+  "authScheme": "basic", "authUser": "agent-bot",
+  "allowedPaths": ["GET /team/app.git/info/refs", "POST /team/app.git/git-upload-pack$"] }
+```
+
+### Bypassing an endpoint through a tunnel: `tunnel`
+
+An endpoint whose upstream host is also allowlisted can be bypassed: a
+`CONNECT` tunnel to the host, with a credential the guest holds itself,
+reaches every path, outside the rules and the budget. `"tunnel": "closed"`
+refuses `CONNECT` — and plain-HTTP forwarding — to the upstream's **exact
+host, on every port** (22 included), whatever the allowlist says. Subdomains
+are not affected: closing `github.com` leaves `api.github.com` alone, which a
+host deny entry (it covers subdomains, as allowlist entries do) cannot do. In `log`
+mode such a tunnel is forwarded and audited `would_deny`. `"open"` leaves the
+host to the allowlist: the endpoint is then bypassable.
+
+**Absent means `open`.** The proxy keeps configs written before the field
+existed as they were, and leaves the default to whoever generates the config.
+agent-vm sets `closed` for the endpoints a user defines, and `open` for the
+built-in model endpoints: Claude Code also calls `api.anthropic.com` through
+the tunnel (feature flags, telemetry, mcp-proxy), so closing it breaks Claude
+until those calls go through the endpoint (microvm-policy#14).
+
 ### Session budget for a model-API endpoint
 
 An endpoint can cap what one proxy process — one session — spends on it, and
@@ -234,9 +335,10 @@ A log that cannot be read is never clean: an audit run should treat 65 and
 `nix flake check` runs the proxy's Go unit tests, the `egress-report`
 summariser against a synthesised capture and its verdict against synthesised
 audit logs, a multi-node `nixosTest` (`egress-integration`) that drives the
-real proxy — reverse-proxy strip/inject, path allowlist, `CONNECT` allow/deny
-with port grants, host-local refusal in both modes, upstream-proxy chaining,
-a session budget, and `verdict` on
+real proxy — reverse-proxy strip/inject, path allowlist, method and `*`
+rules with Basic auth on a forge endpoint, `CONNECT` allow/deny with port
+grants and a closed tunnel, host-local refusal in both modes, upstream-proxy
+chaining, a session budget, and `verdict` on
 its real log —
 across four VMs, and one (`guest-pod-network`) that
 runs the guest module without slirp: policy as instance data, the proxy

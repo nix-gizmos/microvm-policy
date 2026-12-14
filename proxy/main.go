@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -9,7 +10,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path"
 	"strings"
 	"time"
 )
@@ -64,14 +64,32 @@ type Endpoint struct {
 	// credential it held before.
 	KeyFile string `json:"keyFile"`
 	// Header names the credential header: "x-api-key",
-	// "x-goog-api-key", … — or "authorization", sent as a Bearer token.
+	// "x-goog-api-key", … (the key is its value) — or "authorization",
+	// sent in AuthScheme.
 	Header string `json:"header"`
-	// AllowedPaths are the upstream paths permitted once Prefix is stripped:
-	// "/v1/messages" covers that path and everything below it,
-	// "/v1/messages$" only the exact path. Everything else is denied: every
+	// AuthScheme is how the key is sent in an "authorization" header:
+	// "bearer" (the default: "Bearer <key>"), "basic" ("Basic
+	// base64(<AuthUser>:<key>)", e.g. GitHub git over HTTPS with the user
+	// x-access-token, Forgejo with the account name) or "token" ("token
+	// <key>", Gitea and Forgejo). Only valid with header "authorization".
+	AuthScheme string `json:"authScheme"`
+	// AuthUser is the fixed user name AuthScheme "basic" sends; only valid
+	// with it, and required by it.
+	AuthUser string `json:"authUser"`
+	// AllowedPaths are the rules (rules.go): the requests permitted once
+	// Prefix is stripped. "/v1/messages" covers that path and everything
+	// below it, "/v1/messages$" only the exact path; an optional method
+	// limits a rule to it ("POST /v1/messages$"), and "*" stands for one
+	// path segment ("GET /team/*/info/refs"). A request path that is not
+	// canonical is refused outright. Everything else is denied: every
 	// endpoint is an attack surface, and even with our own key the API is an
 	// exfiltration channel (upload to a files endpoint and the data is gone)
 	// — "allowlists function as capability grants."
+	//
+	// In log mode (shadow) a request the rules do not grant is forwarded and
+	// audited would_deny, but without the host's credential: the client's
+	// are stripped as always, and the host's is added only where the rules
+	// allow.
 	AllowedPaths []string `json:"allowedPaths"`
 	// Usage names how to read token usage out of responses ("anthropic": the
 	// Messages API, streamed or not). Empty: tokens are not counted.
@@ -80,6 +98,22 @@ type Endpoint struct {
 	// are refused (403) and audited as over_budget, in both modes — a budget
 	// is a spending limit, not an egress rule the shadow rung would relax.
 	Budget *Budget `json:"budget"`
+	// Tunnel says whether a CONNECT tunnel may reach this endpoint's
+	// upstream host, where the guest could use a credential of its own,
+	// outside the rules and the budget: "closed" refuses CONNECT (and
+	// plain-HTTP forwarding) to the upstream's exact host on every port —
+	// subdomains are not affected, and in log mode it is forwarded and
+	// audited would_deny — while "open" leaves it to the allowlist.
+	//
+	// Absent means "open". That deviates from the "closed" default proposed
+	// for user-defined endpoints in microvm-policy#23, on purpose: the
+	// default is the consumer's to choose, per endpoint, and configs written
+	// before the field existed keep their meaning. agent-vm, which generates
+	// this config, sets "closed" for the endpoints a user defines and "open"
+	// for the built-in model endpoints, whose hosts Claude Code also calls
+	// through the tunnel (feature flags, telemetry, mcp-proxy; see
+	// microvm-policy#14).
+	Tunnel string `json:"tunnel"`
 
 	upstreamURL *url.URL
 	meter       meter
@@ -227,17 +261,16 @@ func (ep *Endpoint) init() error {
 		return fmt.Errorf("upstream must be an origin like https://api.example.com, got %q", ep.Upstream)
 	}
 	ep.upstreamURL = u
-	if !isLowerHeaderName(ep.Header) {
-		return fmt.Errorf("header must be a lowercase header name like \"x-api-key\" or \"authorization\", got %q", ep.Header)
-	}
-	if err := validateAllowedPaths(ep.AllowedPaths); err != nil {
-		return err
-	}
-	if err := ep.initBudget(); err != nil {
-		return err
-	}
-	if err := ep.initKeyFile(); err != nil {
-		return err
+	for _, check := range []func() error{
+		ep.initHeader,
+		ep.initTunnel,
+		func() error { return validateAllowedPaths(ep.AllowedPaths) },
+		ep.initBudget,
+		ep.initKeyFile,
+	} {
+		if err := check(); err != nil {
+			return err
+		}
 	}
 	if ep.KeyEnv != "" {
 		ep.key = os.Getenv(ep.KeyEnv)
@@ -245,23 +278,6 @@ func (ep *Endpoint) init() error {
 			// A proxy that silently stops injecting is the quiet failure
 			// the policy track's rule 2 forbids: fail the launch instead.
 			return fmt.Errorf("credential env %s is empty — unset keyEnv explicitly for OAuth mode", ep.KeyEnv)
-		}
-	}
-	return nil
-}
-
-func validateAllowedPaths(allowed []string) error {
-	if len(allowed) == 0 {
-		return fmt.Errorf("allowedPaths must not be empty — an endpoint with no reachable path is a config error, not a default")
-	}
-	for _, a := range allowed {
-		// Requests are matched after path.Clean, so an unclean entry (a
-		// trailing slash, a dot segment) could never match: refuse it rather
-		// than ship a grant that silently grants nothing — or, for "/",
-		// everything.
-		p := strings.TrimSuffix(a, "$")
-		if !strings.HasPrefix(p, "/") || p == "/" || path.Clean(p) != p || strings.Contains(p, "$") {
-			return fmt.Errorf("allowedPaths entry %q must be a clean absolute path below the root, optionally ending in $ for an exact match", a)
 		}
 	}
 	return nil
@@ -278,4 +294,77 @@ func parseOrigin(s string) (*url.URL, bool) {
 
 func isLowerHeaderName(h string) bool {
 	return h != "" && !strings.ContainsAny(h, " :") && h == strings.ToLower(h)
+}
+
+// Authorization schemes an endpoint can send its key in.
+const (
+	schemeBearer = "bearer"
+	schemeBasic  = "basic"
+	schemeToken  = "token"
+)
+
+// initHeader checks Header, AuthScheme and AuthUser, and settles the
+// default scheme.
+func (ep *Endpoint) initHeader() error {
+	if !isLowerHeaderName(ep.Header) {
+		return fmt.Errorf("header must be a lowercase header name like \"x-api-key\" or \"authorization\", got %q", ep.Header)
+	}
+	if ep.Header != "authorization" {
+		if ep.AuthScheme != "" || ep.AuthUser != "" {
+			return fmt.Errorf("authScheme and authUser apply to header \"authorization\" only; %q carries the key as it is", ep.Header)
+		}
+		return nil
+	}
+	if ep.AuthScheme == "" {
+		ep.AuthScheme = schemeBearer
+	}
+	switch ep.AuthScheme {
+	case schemeBasic:
+		return basicUserError(ep.AuthUser)
+	case schemeBearer, schemeToken:
+		if ep.AuthUser != "" {
+			return fmt.Errorf("authUser applies to authScheme \"basic\" only, not %q", ep.AuthScheme)
+		}
+		return nil
+	}
+	return fmt.Errorf("authScheme must be \"bearer\", \"basic\" or \"token\", got %q", ep.AuthScheme)
+}
+
+// authorization is the Authorization header value that sends key.
+func (ep *Endpoint) authorization(key string) string {
+	switch ep.AuthScheme {
+	case schemeBasic:
+		return "Basic " + base64.StdEncoding.EncodeToString([]byte(ep.AuthUser+":"+key))
+	case schemeToken:
+		return "token " + key
+	}
+	return "Bearer " + key
+}
+
+// basicUserError says why u cannot be scheme basic's user name, or nil.
+// RFC 7617: the user-id cannot contain a colon.
+func basicUserError(u string) error {
+	if u == "" || strings.ContainsAny(u, ":\r\n") {
+		return fmt.Errorf("authScheme \"basic\" needs authUser, a user name without a colon, got %q", u)
+	}
+	return nil
+}
+
+// Endpoint.Tunnel's values; absent is tunnelOpen.
+const (
+	tunnelOpen   = "open"
+	tunnelClosed = "closed"
+)
+
+func (ep *Endpoint) initTunnel() error {
+	if ep.Tunnel != "" && ep.Tunnel != tunnelOpen && ep.Tunnel != tunnelClosed {
+		return fmt.Errorf("tunnel must be \"closed\", \"open\" or absent (open), got %q", ep.Tunnel)
+	}
+	return nil
+}
+
+// closesHost reports whether a tunnel to host would bypass this endpoint:
+// its tunnel is closed and host is the upstream's own, exactly.
+func (ep *Endpoint) closesHost(host string) bool {
+	return ep.Tunnel == tunnelClosed && normalizeHost(host) == normalizeHost(ep.upstreamURL.Hostname())
 }

@@ -176,10 +176,11 @@ func TestEndpointPathAllowlist(t *testing.T) {
 
 	t.Run("dot-dot cannot escape the allowed subtree", func(t *testing.T) {
 		ts, _ := newTestProxy(t, "enforce", "", []*Endpoint{anthropicEndpoint(t, backend.URL)})
-		// Sent raw: the Go client would clean the path before it left.
+		// Sent raw: the Go client would clean the path before it left. Refused
+		// as not canonical, rather than cleaned to /v1/files and matched.
 		resp := rawRequest(t, ts.URL, "GET /anthropic/v1/messages/../files HTTP/1.1\r\nHost: x\r\n\r\n", nil)
-		if resp.StatusCode != http.StatusForbidden {
-			t.Fatalf("status = %d, want 403 for the cleaned path /v1/files", resp.StatusCode)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400 for a path that is not canonical", resp.StatusCode)
 		}
 	})
 }
@@ -597,4 +598,75 @@ func TestConnectChainsThroughUpstreamProxy(t *testing.T) {
 			t.Fatalf("CONNECT status = %d, want 502", resp.StatusCode)
 		}
 	})
+}
+
+func TestEndpointAuthSchemes(t *testing.T) {
+	cases := map[string]struct {
+		scheme, user, want string
+	}{
+		"default is bearer": {"", "", "Bearer forge-token"},
+		"bearer":            {"bearer", "", "Bearer forge-token"},
+		// base64("x-access-token:forge-token")
+		"basic": {"basic", "x-access-token", "Basic eC1hY2Nlc3MtdG9rZW46Zm9yZ2UtdG9rZW4="},
+		"token": {"token", "", "token forge-token"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if got := r.Header.Get("Authorization"); got != c.want {
+					t.Errorf("Authorization = %q, want %q", got, c.want)
+				}
+				for _, h := range []string{"X-Api-Key", "Cookie", "Proxy-Authorization"} {
+					if got := r.Header.Get(h); got != "" {
+						t.Errorf("%s = %q, want it stripped", h, got)
+					}
+				}
+			}))
+			defer backend.Close()
+			ep := &Endpoint{
+				Prefix: "/forge", Upstream: backend.URL, Header: "authorization",
+				AuthScheme: c.scheme, AuthUser: c.user,
+				AllowedPaths: []string{"/team"},
+			}
+			if err := ep.init(); err != nil {
+				t.Fatal(err)
+			}
+			ep.key = "forge-token"
+			ts, _ := newTestProxy(t, "enforce", "", []*Endpoint{ep})
+			req, _ := http.NewRequest(http.MethodGet, ts.URL+"/forge/team/app.git/info/refs", nil)
+			req.Header.Set("Authorization", "Basic Z3Vlc3Q6b3du") // the guest's own
+			req.Header.Set("X-Api-Key", "planted")
+			req.Header.Set("Cookie", "session=stolen")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200", resp.StatusCode)
+			}
+		})
+	}
+}
+
+func TestEndpointAuthSchemeRejects(t *testing.T) {
+	cases := map[string]func(*Endpoint){
+		"unknown scheme":      func(ep *Endpoint) { ep.Header = "authorization"; ep.AuthScheme = "digest" },
+		"uppercase scheme":    func(ep *Endpoint) { ep.Header = "authorization"; ep.AuthScheme = "Bearer" },
+		"basic without user":  func(ep *Endpoint) { ep.Header = "authorization"; ep.AuthScheme = "basic" },
+		"basic user colon":    func(ep *Endpoint) { ep.Header = "authorization"; ep.AuthScheme = "basic"; ep.AuthUser = "a:b" },
+		"user without basic":  func(ep *Endpoint) { ep.Header = "authorization"; ep.AuthUser = "bot" },
+		"user with token":     func(ep *Endpoint) { ep.Header = "authorization"; ep.AuthScheme = "token"; ep.AuthUser = "bot" },
+		"scheme on x-api-key": func(ep *Endpoint) { ep.Header = "x-api-key"; ep.AuthScheme = "bearer" },
+		"user on x-api-key":   func(ep *Endpoint) { ep.Header = "x-api-key"; ep.AuthUser = "bot" },
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			ep := &Endpoint{Prefix: "/forge", Upstream: "https://forge.example", AllowedPaths: []string{"/team"}}
+			mutate(ep)
+			if err := ep.init(); err == nil {
+				t.Errorf("init accepted %+v", ep)
+			}
+		})
+	}
 }
