@@ -23,6 +23,8 @@ Shapes the traffic mix the summarizer has to classify:
  19. DHCPv6 Reply -> the guest's fe80:: on 546     -> link scope, counts nothing
  20. SSDP to 239.255.255.250:1900           -> v4 multicast, counts nothing
  21. TCP SYN to a link-local [fe80::1]:80   -> link scope, counts nothing
+ 22. DNS answers naming both gateways      -> a name does not hide a gateway flow
+ 23. UDP to 10.0.2.2:9999 and [fec0::2]:9998 -> the gateway, labelled in the UDP section
 """
 import struct
 import sys
@@ -131,6 +133,10 @@ packets = [
     eth(ipv6(PASST6_LL, GUEST6_LL, 17, udp(547, 546, bytes(4))), 0x86DD),
     eth(ipv4(GUEST, bytes([239, 255, 255, 250]), 17, udp(40013, 1900, bytes(8)))),
     eth(ipv6(GUEST6_LL, PASST6_LL, 6, tcp(40014, 80, 0x02)), 0x86DD),
+    eth(ipv4(RESOLVER, GUEST, 17, udp(53, 40015, dns_answer(5, "gw.example", GATEWAY)))),
+    eth(ipv4(RESOLVER, GUEST, 17, udp(53, 40016, dns_answer(6, "gw6.example", GATEWAY6, 28)))),
+    eth(ipv4(GUEST, GATEWAY, 17, udp(40017, 9999, bytes(8)))),
+    eth(ipv6(GUEST6, GATEWAY6, 17, udp(40018, 9998, bytes(8))), 0x86DD),
 ]
 
 with open(sys.argv[1], "wb") as f:

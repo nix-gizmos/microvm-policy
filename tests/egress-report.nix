@@ -44,11 +44,14 @@ pkgs.runCommand "egress-report-test"
       exit 1
     fi
     # The slirp gateway is the host, over v4 and v6 alike (fec0::2 is not the
-    # guest): listed, and labelled as the host.
+    # guest): listed, and labelled, in the TCP and the UDP section, though a
+    # DNS answer named both addresses (gw.example, gw6.example).
     host='  — the gateway (host loopback under slirp)'
     grep -qxF "       1  10.0.2.2:5432$host" report.txt
     grep -qxF "       1  [fec0::2]:8080$host" report.txt
-    if [ "$(grep -c 'the gateway (' report.txt)" -ne 2 ]; then
+    grep -qxF "       1  10.0.2.2:9999$host" report.txt
+    grep -qxF "       1  [fec0::2]:9998$host" report.txt
+    if [ "$(grep -c 'the gateway (' report.txt)" -ne 4 ]; then
       echo "FAIL: a destination other than the gateway labelled as the host" >&2
       exit 1
     fi
