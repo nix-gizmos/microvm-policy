@@ -119,6 +119,15 @@ function is_host(a) {
   if (a !~ /:/) return a == "10.0.2.2"
   return v6_expand(a) == "fec0:0:0:0:0:0:0:2"
 }
+# Link-local and multicast destinations never leave the link (fe80::/10,
+# ff00::/8, 224.0.0.0/4, the v4 broadcast): DHCPv6, router and neighbour
+# discovery, SSDP. Not egress. 169.254.0.0/16 is not among them: the cloud
+# metadata service lives there, and a flow to it is worth seeing.
+function is_link_scope(a,   e) {
+  if (a !~ /:/) return a ~ /^(22[4-9]|23[0-9])\./ || a == "255.255.255.255"
+  e = v6_expand(a)
+  return e ~ /^fe[89ab][0-9a-f]:/ || e ~ /^ff[0-9a-f][0-9a-f]:/
+}
 function destkey(a, port) { return (a ~ /:/ ? "[" a "]" : a) ":" port }
 function strippat(p) {
   sub(/#.*/, "", p); gsub(/[ \t\r]/, "", p)
@@ -175,11 +184,11 @@ SUMMARIZE_AWK='
         dnscount[d]++; seen[d] = 1
       }
     }
-  } else if (tport != "" && ip != "" && !is_guest(ip)) {
+  } else if (tport != "" && ip != "" && !is_guest(ip) && !is_link_scope(ip)) {
     tcpdst[destkey(ip, tport)]++; dstip[destkey(ip, tport)] = ip
-  } else if (uport != "" && ip != "" && !is_guest(ip)) {
-    # DNS is counted above; DHCP and mDNS are local noise, not egress.
-    if (uport != 53 && uport != 67 && uport != 68 && uport != 5353) {
+  } else if (uport != "" && ip != "" && !is_guest(ip) && !is_link_scope(ip)) {
+    # DNS is counted above; DHCP, DHCPv6 and mDNS are local noise, not egress.
+    if (uport != 53 && uport != 67 && uport != 68 && uport != 546 && uport != 547 && uport != 5353) {
       udpdst[destkey(ip, uport)]++; dstip[destkey(ip, uport)] = ip
     }
   }

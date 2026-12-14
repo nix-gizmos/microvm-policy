@@ -332,6 +332,9 @@ or not a name was seen for it, and marked:
 
 IPv6 addresses are compared in a normalised form, so `fec0::2`,
 `fec0:0:0:0:0:0:0:2` and `fec0::0002` are the same address.
+Link-local and multicast destinations (`fe80::/10`, `ff00::/8`, `224.0.0.0/4`)
+never leave the link and count nothing, nor does DHCPv6. `169.254.0.0/16` is
+listed: the cloud metadata service lives there.
 
 ### Judging a run: `egress-report verdict`
 

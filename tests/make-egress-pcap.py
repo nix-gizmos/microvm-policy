@@ -19,6 +19,10 @@ Shapes the traffic mix the summarizer has to classify:
  15. TCP SYN to 10.0.2.2:5432              -> the host (slirp gateway), labelled
  16. inbound IPv6 SYN to [fec0::15]:22     -> the guest (passt), counts nothing
  17. inbound IPv6 SYN to a SLAAC fec0:: guest -> the guest (slirp), counts nothing
+ 18. DHCPv6 Solicit fe80:: guest -> [ff02::1:2]:547 -> link scope, counts nothing
+ 19. DHCPv6 Reply -> the guest's fe80:: on 546     -> link scope, counts nothing
+ 20. SSDP to 239.255.255.250:1900           -> v4 multicast, counts nothing
+ 21. TCP SYN to a link-local [fe80::1]:80   -> link scope, counts nothing
 """
 import struct
 import sys
@@ -33,6 +37,10 @@ GATEWAY = bytes([10, 0, 2, 2])
 GATEWAY6 = bytes.fromhex("fec0" + "0" * 26 + "02")
 # slirp's SLAAC-derived guest address: still the guest, unlike fec0::2.
 GUEST6_SLAAC = bytes.fromhex("fec0" + "0" * 12 + "505400fffe123456")
+# Link scope: the guest's link-local address, passt's, DHCPv6's multicast group.
+GUEST6_LL = bytes.fromhex("fe80" + "0" * 12 + "505400fffe123456")
+PASST6_LL = bytes.fromhex("fe80" + "0" * 26 + "01")
+DHCP6_GROUP = bytes.fromhex("ff02" + "0" * 20 + "00010002")
 
 
 def eth(payload, ethertype=0x0800):
@@ -119,6 +127,10 @@ packets = [
     eth(ipv4(GUEST, GATEWAY, 6, tcp(40010, 5432, 0x02))),
     eth(ipv6(V6_UNKNOWN, GUEST6, 6, tcp(40012, 22, 0x02)), 0x86DD),
     eth(ipv6(V6_UNKNOWN, GUEST6_SLAAC, 6, tcp(40011, 22, 0x02)), 0x86DD),
+    eth(ipv6(GUEST6_LL, DHCP6_GROUP, 17, udp(546, 547, bytes(4))), 0x86DD),
+    eth(ipv6(PASST6_LL, GUEST6_LL, 17, udp(547, 546, bytes(4))), 0x86DD),
+    eth(ipv4(GUEST, bytes([239, 255, 255, 250]), 17, udp(40013, 1900, bytes(8)))),
+    eth(ipv6(GUEST6_LL, PASST6_LL, 6, tcp(40014, 80, 0x02)), 0x86DD),
 ]
 
 with open(sys.argv[1], "wb") as f:

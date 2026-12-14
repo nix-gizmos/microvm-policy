@@ -58,6 +58,12 @@ pkgs.runCommand "egress-report-test"
       echo "FAIL: inbound packet to the guest's v6 address counted as a destination" >&2
       exit 1
     fi
+    # Link scope never leaves the link: DHCPv6 both ways, SSDP multicast, a
+    # TCP SYN to a link-local address.
+    if grep -qE 'fe80:|ff02:|239\.255\.255\.250|:54[67]$' report.txt; then
+      echo "FAIL: a link-local or multicast destination counted as egress" >&2
+      exit 1
+    fi
     if grep -q 'claude-vm' report.txt; then
       echo "FAIL: single-label hostname lookup counted as an egress domain" >&2
       exit 1
