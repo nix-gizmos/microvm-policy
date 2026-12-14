@@ -158,10 +158,12 @@ func load(path string) (*Proxy, *Config, error) {
 		allow:         allow,
 		endpoints:     endpoints,
 		audit:         slog.New(slog.NewJSONHandler(auditW, nil)),
-		transport:     &http.Transport{Proxy: http.ProxyFromEnvironment},
 		upstreamProxy: http.ProxyFromEnvironment,
 		usageFile:     cfg.UsageFile,
 	}
+	// Endpoint upstreams and plain-HTTP forwarding chain like the tunnel leg
+	// and refuse the host's own addresses like it.
+	p.transport = p.newTransport()
 	// The usage file exists from the start, before the proxy says it is up: a
 	// reader at exit finds one even when no request came, and one that cannot
 	// be written is found now, not after the session.

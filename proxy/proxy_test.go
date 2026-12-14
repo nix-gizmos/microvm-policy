@@ -47,6 +47,9 @@ func newTestProxy(t *testing.T, mode, allowlist string, endpoints []*Endpoint) (
 		endpoints: endpoints,
 		audit:     slog.New(slog.NewJSONHandler(audit, nil)),
 		transport: http.DefaultTransport,
+		// The backends here listen on loopback; hostlocal_test.go turns the
+		// refusal back on.
+		allowHostLocal: true,
 	}
 	ts := httptest.NewServer(p)
 	t.Cleanup(ts.Close)

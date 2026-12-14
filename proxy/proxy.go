@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"path"
 	"strconv"
@@ -29,6 +30,12 @@ type Proxy struct {
 	// usageFile receives each endpoint's spend (Config.UsageFile).
 	usageFile string
 	usageMu   sync.Mutex
+	// allowHostLocal turns the host-local refusal (hostlocal.go) off. Tests
+	// only: their backends listen on loopback.
+	allowHostLocal bool
+	// lookupIP resolves a chained target's name (nil: the default
+	// resolver). Tests inject their own.
+	lookupIP func(ctx context.Context, host string) ([]netip.Addr, error)
 }
 
 // decide maps an allowlist verdict to this mode's action. Log mode is the
@@ -90,6 +97,18 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 	host, port := splitHostPort(r.Host, 443)
+	// ⛔ Refused in BOTH modes: judged as sent, or not at all.
+	if !asciiTarget(host) {
+		p.log("connect", host, port, "", "deny")
+		http.Error(w, nonASCIIMsg("CONNECT "+r.Host, host), http.StatusBadRequest)
+		return
+	}
+	// ⛔ Refused in BOTH modes, before the allowlist: no entry grants it.
+	if p.hostLocalTarget(host) {
+		p.log("connect", host, port, "", "host_local")
+		http.Error(w, hostLocalMsg("CONNECT "+r.Host, host), http.StatusForbidden)
+		return
+	}
 	decision := p.decide(p.allow.Allowed(host, port))
 	p.log("connect", host, port, "", decision)
 	if decision == "deny" {
@@ -97,6 +116,12 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	upstream, err := p.dialContext(r.Context(), host, port)
+	if errors.Is(err, errHostLocal) {
+		// A name that resolved to a host-local address, at connect time.
+		p.log("connect", host, port, "", "host_local")
+		http.Error(w, hostLocalMsg("CONNECT "+r.Host, host)+": "+err.Error(), http.StatusForbidden)
+		return
+	}
 	if err != nil {
 		http.Error(w, "egress-proxy: cannot reach "+r.Host+": "+err.Error(), http.StatusBadGateway)
 		return
@@ -139,12 +164,16 @@ func (p *Proxy) dialContext(ctx context.Context, host string, port int) (net.Con
 	addr := net.JoinHostPort(host, strconv.Itoa(port))
 	paddr := p.upstreamProxyAddr(addr)
 	if paddr == "" {
-		var d net.Dialer
-		conn, err := d.DialContext(ctx, "tcp", addr)
+		conn, err := p.targetDialer().DialContext(ctx, "tcp", addr)
 		if err != nil {
 			return nil, fmt.Errorf("direct: %w", err)
 		}
 		return conn, nil
+	}
+	// The upstream proxy resolves and connects: vet the target here, and
+	// dial the proxy itself unguarded — it may listen on loopback.
+	if p.chainedTargetHostLocal(ctx, host) {
+		return nil, fmt.Errorf("via upstream proxy %s: %s is %w", paddr, host, errHostLocal)
 	}
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "tcp", paddr)
@@ -179,14 +208,7 @@ func (p *Proxy) upstreamProxyAddr(addr string) string {
 	if err != nil || proxyURL == nil {
 		return ""
 	}
-	if proxyURL.Port() != "" {
-		return proxyURL.Host
-	}
-	port := "80"
-	if proxyURL.Scheme == "https" {
-		port = "443"
-	}
-	return net.JoinHostPort(proxyURL.Hostname(), port)
+	return proxyHostPort(proxyURL)
 }
 
 // bufferedConn keeps bytes the upstream proxy's reader buffered past its
@@ -320,6 +342,7 @@ func (p *Proxy) forwardMetered(ep *Endpoint, w http.ResponseWriter, out *http.Re
 		}
 	}
 	if err := p.roundTrip(w, out, tap); err != nil {
+		p.auditHostLocal(err, "api", ep.upstreamURL.Host, 0, rest)
 		if notSent(err) {
 			ep.unadmit()
 		}
@@ -338,10 +361,11 @@ func (p *Proxy) forwardMetered(ep *Endpoint, w http.ResponseWriter, out *http.Re
 }
 
 // notSent tells a request that never reached the upstream — its connection
-// was never made — from one whose fate is unknown.
+// was never made, or was refused as host-local before it was — from one
+// whose fate is unknown.
 func notSent(err error) bool {
 	var op *net.OpError
-	return errors.As(err, &op) && op.Op == "dial"
+	return errors.Is(err, errHostLocal) || (errors.As(err, &op) && op.Op == "dial")
 }
 
 // pathAllowed grants "/v1/messages" and everything below it, but
@@ -367,6 +391,18 @@ func pathAllowed(allowed []string, rest string) bool {
 
 func (p *Proxy) serveForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	host, port := splitHostPort(r.URL.Host, 80)
+	// ⛔ Refused in BOTH modes: judged as sent, or not at all.
+	if !asciiTarget(host) {
+		p.log("http", host, port, r.URL.Path, "deny")
+		http.Error(w, nonASCIIMsg(r.Method+" "+r.URL.String(), host), http.StatusBadRequest)
+		return
+	}
+	// ⛔ Refused in BOTH modes, before the allowlist: no entry grants it.
+	if p.hostLocalTarget(host) {
+		p.log("http", host, port, r.URL.Path, "host_local")
+		http.Error(w, hostLocalMsg(r.Method+" "+r.URL.String(), host), http.StatusForbidden)
+		return
+	}
 	decision := p.decide(p.allow.Allowed(host, port))
 	p.log("http", host, port, r.URL.Path, decision)
 	if decision == "deny" {
@@ -381,7 +417,7 @@ func (p *Proxy) serveForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	// No credential handling here: like the CONNECT tunnel, third-party
 	// traffic passes untouched — the proxy manages credentials only for the
 	// endpoints it owns.
-	_ = p.roundTrip(w, out, nil)
+	p.auditHostLocal(p.roundTrip(w, out, nil), "http", host, port, r.URL.Path)
 }
 
 // roundTrip sends out and streams the response back; its error is the
@@ -389,6 +425,11 @@ func (p *Proxy) serveForwardHTTP(w http.ResponseWriter, r *http.Request) {
 // sees the response body too, as it passes.
 func (p *Proxy) roundTrip(w http.ResponseWriter, out *http.Request, tap func(*http.Response) io.Writer) error {
 	resp, err := p.transport.RoundTrip(out)
+	if errors.Is(err, errHostLocal) {
+		// The caller audits it as host_local.
+		http.Error(w, hostLocalMsg(out.Method+" "+out.URL.String(), out.URL.Hostname())+": "+err.Error(), http.StatusForbidden)
+		return fmt.Errorf("round trip: %w", err)
+	}
 	if err != nil {
 		http.Error(w, "egress-proxy: upstream error: "+err.Error(), http.StatusBadGateway)
 		return fmt.Errorf("round trip: %w", err)
