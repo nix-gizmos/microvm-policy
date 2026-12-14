@@ -227,6 +227,20 @@ pkgs.testers.runNixOSTest {
         "grep -q '403' /tmp/deny.log"
     )
 
+    # --- the host's own addresses are never a destination, in either mode:
+    #     each proxy is asked to CONNECT to its own listener on 127.0.0.1 —
+    #     proxy enforcing, corp in log (shadow) mode, which would otherwise
+    #     tunnel anything ---
+    for via, port in [("proxy:3128", 3128), ("corp:3129", 3129)]:
+        client.succeed(
+            f"env -u no_proxy -u NO_PROXY curl -sv -x http://{via} https://127.0.0.1:{port}/ >/tmp/hl.log 2>&1 || true; "
+            "grep -q 'HTTP/1.1 403' /tmp/hl.log"
+        )
+    for node, port in [(proxy, 3128), (corp, 3129)]:
+        audit = node.succeed(f"cat /tmp/{node.name}-audit.jsonl")
+        assert f'"host":"127.0.0.1","port":{port},"path":"","decision":"host_local"' in audit, \
+            f"{node.name} did not refuse its own loopback as host_local: {audit!r}"
+
     # --- chaining: every upstream dial went through corp, so corp's audit log
     #     holds both legs. This is the corporate-upstream-proxy path, verified
     #     without a real corporate proxy. ---
@@ -291,5 +305,6 @@ pkgs.testers.runNixOSTest {
     assert "deny api upstream/v1/files" in verdict and "deny connect upstream:443" in verdict, \
         f"verdict did not name the denials: {verdict!r}"
     assert "over_budget api upstream/v1/messages" in verdict, f"verdict did not name the refusal past the budget: {verdict!r}"
+    assert "host_local connect 127.0.0.1:3128" in verdict, f"verdict did not name the host-local refusal: {verdict!r}"
   '';
 }
