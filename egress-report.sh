@@ -73,9 +73,61 @@ function norm(d) { d = tolower(d); sub(/\.$/, "", d); return d }
 # Resolver meta-traffic, not egress: single-label names (the guest resolving
 # its own hostname) and reverse lookups.
 function is_local_name(d) { return d !~ /\./ || d ~ /\.arpa$/ }
-# slirp defaults: guest v4 10.0.2.15, guest v6 inside fec0::/64. A packet
-# whose destination is the guest is inbound and counts nothing.
-function is_guest(a) { return a == "10.0.2.15" || a ~ /^fec0:/ }
+# An IPv6 address as eight lowercase hextets without leading zeros
+# ("fec0:0:0:0:0:0:0:2"), so any text form of one address compares equal:
+# "::" anywhere, leading zeros, upper case, an embedded dotted quad, a zone.
+# tshark prints the RFC 5952 form, but nothing below should depend on it.
+# Returns "" for anything that does not parse.
+function v6_expand(a,   s, i, g, head, tail, nh, nt, out, q) {
+  if (a in v6cache) return v6cache[a]
+  s = tolower(a); sub(/%.*/, "", s)
+  if (s ~ /[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) {
+    # Last 32 bits written as a dotted quad: turn them into two hextets.
+    split(substr(s, match(s, /[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/)), q, ".")
+    s = substr(s, 1, RSTART - 1) sprintf("%x:%x", q[1] * 256 + q[2], q[3] * 256 + q[4])
+  }
+  if ((i = index(s, "::")) > 0) {
+    head = substr(s, 1, i - 1); tail = substr(s, i + 2)
+    if (index(tail, "::")) return v6cache[a] = ""
+    nh = (head == "" ? 0 : split(head, g, ":"))
+    nt = (tail == "" ? 0 : split(tail, g, ":"))
+    if (nh + nt > 7) return v6cache[a] = ""
+    s = head
+    for (i = nh + nt; i < 8; i++) s = s (s == "" ? "" : ":") "0"
+    if (tail != "") s = s ":" tail
+  }
+  if (split(s, g, ":") != 8) return v6cache[a] = ""
+  out = ""
+  for (i = 1; i <= 8; i++) {
+    if (g[i] !~ /^[0-9a-f]+$/ || length(g[i]) > 4) return v6cache[a] = ""
+    out = out (i > 1 ? ":" : "") sprintf("%x", strtonum("0x" g[i]))
+  }
+  return v6cache[a] = out
+}
+# slirp defaults: guest v4 10.0.2.15, guest v6 inside fec0::/64 (SLAAC under
+# slirp, fec0::15 under passt) — except the gateway fec0::2 and the resolver
+# fec0::3, which are destinations. A packet whose destination is the guest
+# is inbound and counts nothing.
+function is_guest(a,   e) {
+  if (a !~ /:/) return a == "10.0.2.15"
+  e = v6_expand(a)
+  return e ~ /^fec0:0:0:0:/ && e != "fec0:0:0:0:0:0:0:2" && e != "fec0:0:0:0:0:0:0:3"
+}
+# The gateway, 10.0.2.2 or fec0::2: slirp (and passt) hand a connection to it
+# to the host loopback, so it reaches services listening on the host.
+function is_host(a) {
+  if (a !~ /:/) return a == "10.0.2.2"
+  return v6_expand(a) == "fec0:0:0:0:0:0:0:2"
+}
+# Link-local and multicast destinations never leave the link (fe80::/10,
+# ff00::/8, 224.0.0.0/4, the v4 broadcast): DHCPv6, router and neighbour
+# discovery, SSDP. Not egress. 169.254.0.0/16 is not among them: the cloud
+# metadata service lives there, and a flow to it is worth seeing.
+function is_link_scope(a,   e) {
+  if (a !~ /:/) return a ~ /^(22[4-9]|23[0-9])\./ || a == "255.255.255.255"
+  e = v6_expand(a)
+  return e ~ /^fe[89ab][0-9a-f]:/ || e ~ /^ff[0-9a-f][0-9a-f]:/
+}
 function destkey(a, port) { return (a ~ /:/ ? "[" a "]" : a) ":" port }
 function strippat(p) {
   sub(/#.*/, "", p); gsub(/[ \t\r]/, "", p)
@@ -94,6 +146,7 @@ function allowed(d,   p, suf) {
 }
 BEGIN {
   FS = "|"
+  HOSTLABEL = "  — the gateway (host loopback under slirp)"
   if (allowfile != "") {
     have_allow = 1
     while ((getline _l < allowfile) > 0) {
@@ -131,11 +184,11 @@ SUMMARIZE_AWK='
         dnscount[d]++; seen[d] = 1
       }
     }
-  } else if (tport != "" && ip != "" && !is_guest(ip)) {
+  } else if (tport != "" && ip != "" && !is_guest(ip) && !is_link_scope(ip)) {
     tcpdst[destkey(ip, tport)]++; dstip[destkey(ip, tport)] = ip
-  } else if (uport != "" && ip != "" && !is_guest(ip)) {
-    # DNS is counted above; DHCP and mDNS are local noise, not egress.
-    if (uport != 53 && uport != 67 && uport != 68 && uport != 5353) {
+  } else if (uport != "" && ip != "" && !is_guest(ip) && !is_link_scope(ip)) {
+    # DNS is counted above; DHCP, DHCPv6 and mDNS are local noise, not egress.
+    if (uport != 53 && uport != 67 && uport != 68 && uport != 546 && uport != 547 && uport != 5353) {
       udpdst[destkey(ip, uport)]++; dstip[destkey(ip, uport)] = ip
     }
   }
@@ -150,9 +203,17 @@ function section(title, arr,   k, any) {
 END {
   section("domains queried (DNS):", dnscount)
   section("TLS connections by SNI:", snicount)
-  # Raw flows whose address resolves to nothing we saw a name for.
-  for (k in tcpdst) if (!(dstip[k] in byip)) tcporphan[k] = tcpdst[k]
-  for (k in udpdst) if (!(dstip[k] in byip)) udporphan[k] = udpdst[k]
+  # Raw flows whose address resolves to nothing we saw a name for. A flow to
+  # the host is listed whatever name it had, and labelled as such: it is the
+  # one destination a reader most needs to notice.
+  for (k in tcpdst) {
+    if (is_host(dstip[k])) tcporphan[k HOSTLABEL] = tcpdst[k]
+    else if (!(dstip[k] in byip)) tcporphan[k] = tcpdst[k]
+  }
+  for (k in udpdst) {
+    if (is_host(dstip[k])) udporphan[k HOSTLABEL] = udpdst[k]
+    else if (!(dstip[k] in byip)) udporphan[k] = udpdst[k]
+  }
   section("TCP destinations with no observed hostname:", tcporphan)
   section("UDP destinations with no observed hostname (DNS/DHCP/mDNS excluded):", udporphan)
   if (have_allow) {

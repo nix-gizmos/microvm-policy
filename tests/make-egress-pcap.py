@@ -15,6 +15,16 @@ Shapes the traffic mix the summarizer has to classify:
  11. IPv6 TCP SYN to [2001:db8::bad]:443    -> no observed hostname, [a]:p form
  12. inbound UDP reply 203.0.113.9 -> guest -> inbound, must count nothing
  13. DNS query  A claude-vm                 -> single label, resolver noise
+ 14. IPv6 TCP SYN to [fec0::2]:8080        -> the host (slirp gateway), labelled
+ 15. TCP SYN to 10.0.2.2:5432              -> the host (slirp gateway), labelled
+ 16. inbound IPv6 SYN to [fec0::15]:22     -> the guest (passt), counts nothing
+ 17. inbound IPv6 SYN to a SLAAC fec0:: guest -> the guest (slirp), counts nothing
+ 18. DHCPv6 Solicit fe80:: guest -> [ff02::1:2]:547 -> link scope, counts nothing
+ 19. DHCPv6 Reply -> the guest's fe80:: on 546     -> link scope, counts nothing
+ 20. SSDP to 239.255.255.250:1900           -> v4 multicast, counts nothing
+ 21. TCP SYN to a link-local [fe80::1]:80   -> link scope, counts nothing
+ 22. DNS answers naming both gateways      -> a name does not hide a gateway flow
+ 23. UDP to 10.0.2.2:9999 and [fec0::2]:9998 -> the gateway, labelled in the UDP section
 """
 import struct
 import sys
@@ -25,6 +35,14 @@ API_ADDR = bytes([198, 51, 100, 10])
 GUEST6 = bytes.fromhex("fec0" + "0" * 26 + "15")
 V6_KNOWN = bytes.fromhex("20010db8" + "0" * 20 + "0010")
 V6_UNKNOWN = bytes.fromhex("20010db8" + "0" * 20 + "0bad")
+GATEWAY = bytes([10, 0, 2, 2])
+GATEWAY6 = bytes.fromhex("fec0" + "0" * 26 + "02")
+# slirp's SLAAC-derived guest address: still the guest, unlike fec0::2.
+GUEST6_SLAAC = bytes.fromhex("fec0" + "0" * 12 + "505400fffe123456")
+# Link scope: the guest's link-local address, passt's, DHCPv6's multicast group.
+GUEST6_LL = bytes.fromhex("fe80" + "0" * 12 + "505400fffe123456")
+PASST6_LL = bytes.fromhex("fe80" + "0" * 26 + "01")
+DHCP6_GROUP = bytes.fromhex("ff02" + "0" * 20 + "00010002")
 
 
 def eth(payload, ethertype=0x0800):
@@ -107,6 +125,18 @@ packets = [
     eth(ipv6(GUEST6, V6_UNKNOWN, 6, tcp(40007, 443, 0x02)), 0x86DD),
     eth(ipv4(bytes([203, 0, 113, 9]), GUEST, 17, udp(123, 40004, bytes(48)))),
     eth(ipv4(GUEST, RESOLVER, 17, udp(40008, 53, dns_query(4, "claude-vm")))),
+    eth(ipv6(GUEST6, GATEWAY6, 6, tcp(40009, 8080, 0x02)), 0x86DD),
+    eth(ipv4(GUEST, GATEWAY, 6, tcp(40010, 5432, 0x02))),
+    eth(ipv6(V6_UNKNOWN, GUEST6, 6, tcp(40012, 22, 0x02)), 0x86DD),
+    eth(ipv6(V6_UNKNOWN, GUEST6_SLAAC, 6, tcp(40011, 22, 0x02)), 0x86DD),
+    eth(ipv6(GUEST6_LL, DHCP6_GROUP, 17, udp(546, 547, bytes(4))), 0x86DD),
+    eth(ipv6(PASST6_LL, GUEST6_LL, 17, udp(547, 546, bytes(4))), 0x86DD),
+    eth(ipv4(GUEST, bytes([239, 255, 255, 250]), 17, udp(40013, 1900, bytes(8)))),
+    eth(ipv6(GUEST6_LL, PASST6_LL, 6, tcp(40014, 80, 0x02)), 0x86DD),
+    eth(ipv4(RESOLVER, GUEST, 17, udp(53, 40015, dns_answer(5, "gw.example", GATEWAY)))),
+    eth(ipv4(RESOLVER, GUEST, 17, udp(53, 40016, dns_answer(6, "gw6.example", GATEWAY6, 28)))),
+    eth(ipv4(GUEST, GATEWAY, 17, udp(40017, 9999, bytes(8)))),
+    eth(ipv6(GUEST6, GATEWAY6, 17, udp(40018, 9998, bytes(8))), 0x86DD),
 ]
 
 with open(sys.argv[1], "wb") as f:

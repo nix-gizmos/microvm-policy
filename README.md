@@ -305,6 +305,40 @@ report what it spent:
   `cacheCreation`, `cacheRead`, `output`; null when not metered),
   `unknownUsage`, `budget`, and `exhausted`.
 
+### Summarising a capture: `egress-report summarize`
+
+```sh
+egress-report summarize <pcap> [--allowlist FILE]
+```
+
+reads the pcap QEMU's `filter-dump` writes in the observe-only modes and
+prints, each counted: the domains queried over DNS, the TLS connections by
+SNI, then the TCP and the UDP destinations with no observed hostname (DNS,
+DHCP and mDNS excluded), as `addr:port` (`[addr]:port` for IPv6). With
+`--allowlist` it appends the observed hostnames that match no entry and
+exits 2 when there are any.
+
+A packet to the guest — `10.0.2.15`, or an address in `fec0::/64` other
+than the gateway `fec0::2` and the resolver `fec0::3` — is inbound: the
+TCP and UDP sections leave it out. A flow to the gateway, `10.0.2.2` or
+`[fec0::2]`, is the one a reader most needs to see: slirp hands it to the
+host's loopback, so it reaches whatever listens there (passt only when told
+to map the gateway to the host). Such a flow is always listed in the TCP or
+UDP section, whether or not a name was seen for it, and marked:
+
+```
+       1  [fec0::2]:8080  — the gateway (host loopback under slirp)
+```
+
+IPv6 addresses are compared in a normalised form, so `fec0::2`,
+`fec0:0:0:0:0:0:0:2` and `fec0::0002` are the same address.
+Link-local and multicast destinations (`fe80::/10`, `ff00::/8`, `224.0.0.0/4`)
+never leave the link, and DHCPv6 is local too: the TCP and UDP sections leave
+them out. `169.254.0.0/16` is listed: the cloud metadata service lives there.
+These address rules apply to the TCP and UDP sections only. DNS queries and
+TLS server names are read from every packet, whatever its address, so an mDNS
+query to `ff02::fb`, for one, can still appear among the domains.
+
 ### Judging a run: `egress-report verdict`
 
 ```sh
