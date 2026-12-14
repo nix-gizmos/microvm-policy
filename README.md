@@ -23,7 +23,8 @@ needs — stays in the consumer.
   `expires_at`; a missing or expired file refuses the request), upstream-proxy
   chaining, and a one-line-per-decision JSONL audit log. Modes: `enforce`
   (deny off-allowlist) and `log` (allow but audit as `would_deny` — the
-  "shadow" rung); the host's own addresses are refused in both
+  "shadow" rung; an endpoint request outside the rules goes upstream without
+  the host's credential); the host's own addresses are refused in both
   (`host_local`, see below). Per endpoint, an optional session budget (see
   below).
 - **`egress-report.sh`** — host-side pcap summariser and live allowlist
@@ -196,6 +197,18 @@ either) rather than cleaned and matched. Other percent-encodings are decoded,
 matched, and sent upstream as what they decode to. Bodies stream in both
 directions: no buffering and no size limit (a git pack passes), and
 `Expect: 100-continue` works.
+
+**Shadow (`log` mode) forwards everything, but adds the host's credential
+only where the rules allow.** A request the rules do not grant is audited
+`would_deny` and sent upstream with no credential at all: the client's are
+stripped as on a granted request, and the host's is not added — with a
+credential that can write, a shadow run would otherwise hand the agent its
+full power. Such a request usually fails upstream (401): on a model-API
+endpoint, an ungranted path such as the batches now does, where it used to
+be sent with the host's key. It still counts against a `budget`
+(`maxRequests`), and past the budget it is refused (`over_budget`) as in
+`enforce`. With no key held (OAuth mode: no `keyEnv`, no `keyFile`) there is
+nothing to withhold, and the client's own token passes as on a granted path.
 
 ### How the credential is sent: `header`, `authScheme`, `authUser`
 

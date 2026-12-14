@@ -305,8 +305,16 @@ func (p *Proxy) serveEndpoint(ep *Endpoint, w http.ResponseWriter, r *http.Reque
 	}
 	// Proxy-directed auth never travels upstream in either mode.
 	out.Header.Del("Proxy-Authorization")
-	if err := ep.injectCredential(out); err != nil {
-		// ⛔ Refused in BOTH modes, and never sent on without a credential:
+	if decision == "would_deny" {
+		// Shadow forwards what the rules do not grant, but the host's
+		// credential goes only where they do: with one that can write, a
+		// shadow run would otherwise hand the agent its full power. The
+		// request goes on without it, and an upstream that needs one
+		// refuses it.
+		ep.withholdCredential(out)
+	} else if err := ep.injectCredential(out); err != nil {
+		// ⛔ A granted request is refused in BOTH modes, and never sent on
+		// without a credential:
 		// with no usable file there is nothing to inject, and falling through
 		// to passthrough would carry the client's own token instead. It never
 		// went upstream, so it spends nothing.
@@ -337,15 +345,34 @@ func (ep *Endpoint) injectCredential(out *http.Request) error {
 	if key == "" {
 		return nil
 	}
-	for _, h := range credentialHeaders {
-		out.Header.Del(h)
-	}
+	ep.stripCredentials(out)
 	if ep.Header == "authorization" {
 		out.Header.Set("Authorization", ep.authorization(key))
 	} else {
 		out.Header.Set(ep.Header, key) // Set canonicalises the name
 	}
 	return nil
+}
+
+// withholdCredential readies a request the rules do not grant for shadow
+// forwarding: the client's credentials are stripped as for a granted one,
+// and the host's is not added. With no key held (OAuth mode) there is
+// nothing to withhold, and the client's own token passes as it would on a
+// granted path.
+func (ep *Endpoint) withholdCredential(out *http.Request) {
+	if ep.key != "" || ep.KeyFile != "" {
+		ep.stripCredentials(out)
+	}
+}
+
+// stripCredentials removes every credential the client sent: the
+// credential-shaped headers, and the endpoint's own header (a custom one
+// like x-goog-api-key is not among them).
+func (ep *Endpoint) stripCredentials(out *http.Request) {
+	for _, h := range credentialHeaders {
+		out.Header.Del(h)
+	}
+	out.Header.Del(ep.Header)
 }
 
 // forwardMetered sends an admitted request upstream and, on a metered path,

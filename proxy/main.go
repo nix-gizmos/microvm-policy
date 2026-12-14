@@ -85,6 +85,11 @@ type Endpoint struct {
 	// endpoint is an attack surface, and even with our own key the API is an
 	// exfiltration channel (upload to a files endpoint and the data is gone)
 	// — "allowlists function as capability grants."
+	//
+	// In log mode (shadow) a request the rules do not grant is forwarded and
+	// audited would_deny, but without the host's credential: the client's
+	// are stripped as always, and the host's is added only where the rules
+	// allow.
 	AllowedPaths []string `json:"allowedPaths"`
 	// Usage names how to read token usage out of responses ("anthropic": the
 	// Messages API, streamed or not). Empty: tokens are not counted.
