@@ -161,6 +161,9 @@
           # The boot-time host-loopback check: a target that answers fails it
           # before any login; refused, dropped (timeout) or none: it passes.
           host-loopback-probe = import ./tests/host-loopback-probe.nix { inherit pkgs lib; };
+          # The probe on its own: what it refuses, what it cannot probe (it
+          # fails closed), refused and answering targets.
+          host-loopback-probe-cli = import ./tests/host-loopback-probe-cli.nix { inherit pkgs lib; };
           # The guest units a login waits for, read off the evaluated config.
           login-ordering = import ./tests/login-ordering.nix {
             inherit pkgs lib;

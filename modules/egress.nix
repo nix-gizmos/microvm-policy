@@ -324,7 +324,7 @@ in
             exit 1 ;;
           *)
             {
-              echo "host-loopback-probe: INCONCLUSIVE — HOST_LOOPBACK_PROBE in ${cfg.stateFile} could not be read."
+              echo "host-loopback-probe: INCONCLUSIVE — HOST_LOOPBACK_PROBE in ${cfg.stateFile} could not be read, or a target could not be probed."
               echo "$result"
             } > /run/host-loopback-probe-failed
             cat /run/host-loopback-probe-failed >&2
