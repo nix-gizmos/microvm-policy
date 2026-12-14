@@ -15,6 +15,10 @@ Shapes the traffic mix the summarizer has to classify:
  11. IPv6 TCP SYN to [2001:db8::bad]:443    -> no observed hostname, [a]:p form
  12. inbound UDP reply 203.0.113.9 -> guest -> inbound, must count nothing
  13. DNS query  A claude-vm                 -> single label, resolver noise
+ 14. IPv6 TCP SYN to [fec0::2]:8080        -> the host (slirp gateway), labelled
+ 15. TCP SYN to 10.0.2.2:5432              -> the host (slirp gateway), labelled
+ 16. inbound IPv6 SYN to [fec0::15]:22     -> the guest (passt), counts nothing
+ 17. inbound IPv6 SYN to a SLAAC fec0:: guest -> the guest (slirp), counts nothing
 """
 import struct
 import sys
@@ -25,6 +29,10 @@ API_ADDR = bytes([198, 51, 100, 10])
 GUEST6 = bytes.fromhex("fec0" + "0" * 26 + "15")
 V6_KNOWN = bytes.fromhex("20010db8" + "0" * 20 + "0010")
 V6_UNKNOWN = bytes.fromhex("20010db8" + "0" * 20 + "0bad")
+GATEWAY = bytes([10, 0, 2, 2])
+GATEWAY6 = bytes.fromhex("fec0" + "0" * 26 + "02")
+# slirp's SLAAC-derived guest address: still the guest, unlike fec0::2.
+GUEST6_SLAAC = bytes.fromhex("fec0" + "0" * 12 + "505400fffe123456")
 
 
 def eth(payload, ethertype=0x0800):
@@ -107,6 +115,10 @@ packets = [
     eth(ipv6(GUEST6, V6_UNKNOWN, 6, tcp(40007, 443, 0x02)), 0x86DD),
     eth(ipv4(bytes([203, 0, 113, 9]), GUEST, 17, udp(123, 40004, bytes(48)))),
     eth(ipv4(GUEST, RESOLVER, 17, udp(40008, 53, dns_query(4, "claude-vm")))),
+    eth(ipv6(GUEST6, GATEWAY6, 6, tcp(40009, 8080, 0x02)), 0x86DD),
+    eth(ipv4(GUEST, GATEWAY, 6, tcp(40010, 5432, 0x02))),
+    eth(ipv6(V6_UNKNOWN, GUEST6, 6, tcp(40012, 22, 0x02)), 0x86DD),
+    eth(ipv6(V6_UNKNOWN, GUEST6_SLAAC, 6, tcp(40011, 22, 0x02)), 0x86DD),
 ]
 
 with open(sys.argv[1], "wb") as f:

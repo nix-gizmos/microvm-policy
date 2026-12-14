@@ -1,9 +1,10 @@
 # Drives egress-report (egress-report.sh, packaged in flake.nix)
 # against a synthesized capture: DNS query/answer, a TLS ClientHello with
-# SNI, and raw TCP/UDP flows with no hostname. Covers the summarize
-# sections, allowlist matching (subdomain + "*." and ":port" tolerance,
-# exit 2 on violations), follow mode's live alert lines, and verdict over
-# proxy audit logs: clean, not clean, unreadable, missing.
+# SNI, raw TCP/UDP flows with no hostname, and flows to the slirp gateway
+# (the host) over v4 and v6. Covers the summarize sections, allowlist
+# matching (subdomain + "*." and ":port" tolerance, exit 2 on violations),
+# follow mode's live alert lines, and verdict over proxy audit logs: clean,
+# not clean, unreadable, missing.
 { pkgs, lib, egressReport }:
 
 pkgs.runCommand "egress-report-test"
@@ -40,6 +41,21 @@ pkgs.runCommand "egress-report-test"
     # Inbound replies and resolver meta-traffic count nothing.
     if grep -q '10\.0\.2\.15' report.txt; then
       echo "FAIL: inbound reply to the guest counted as a destination" >&2
+      exit 1
+    fi
+    # The slirp gateway is the host, over v4 and v6 alike (fec0::2 is not the
+    # guest): listed, and labelled as the host.
+    host='  — the gateway (host loopback under slirp)'
+    grep -qxF "       1  10.0.2.2:5432$host" report.txt
+    grep -qxF "       1  [fec0::2]:8080$host" report.txt
+    if [ "$(grep -c 'the gateway (' report.txt)" -ne 2 ]; then
+      echo "FAIL: a destination other than the gateway labelled as the host" >&2
+      exit 1
+    fi
+    # The guest's own fec0:: addresses (fec0::15 under passt, SLAAC under
+    # slirp) are still the guest: a packet to one is inbound.
+    if grep -qE 'fec0::15|fec0::5054|\]:22$' report.txt; then
+      echo "FAIL: inbound packet to the guest's v6 address counted as a destination" >&2
       exit 1
     fi
     if grep -q 'claude-vm' report.txt; then
