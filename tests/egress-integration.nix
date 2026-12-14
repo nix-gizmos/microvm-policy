@@ -54,6 +54,26 @@ let
       allowedPaths = [ "/v1/messages$" ];
       usage = "anthropic";
       budget = { maxRequests = 1; };
+    } {
+      # A git forge: method and * rules, the key sent as Basic auth. Its
+      # tunnel stays open, since the CONNECT checks below need upstream:80.
+      prefix = "/forge";
+      upstream = "http://upstream";
+      keyEnv = "ANTHROPIC_API_KEY";
+      header = "authorization";
+      authScheme = "basic";
+      authUser = "x-access-token";
+      allowedPaths = [ "GET /team/*/info/refs" "POST /team/app.git/git-upload-pack$" ];
+      tunnel = "open";
+    } {
+      # Never requested: it only closes the tunnel to its host, which the
+      # allowlist grants on :22.
+      prefix = "/closed";
+      upstream = "http://client";
+      keyEnv = "ANTHROPIC_API_KEY";
+      header = "x-api-key";
+      allowedPaths = [ "/x" ];
+      tunnel = "closed";
     }];
   });
 
@@ -105,7 +125,8 @@ pkgs.testers.runNixOSTest {
       networking.firewall.enable = false;
       # Bare 'upstream' grants :80 only; :443 is denied, which also exercises
       # the per-entry port grant.
-      environment.etc."egress-allow.txt".text = "upstream:80\n";
+      # client:22 is allowlisted, but the /closed endpoint closes its tunnel.
+      environment.etc."egress-allow.txt".text = "upstream:80\nclient:22\n";
       environment.systemPackages = [ egressReport ];
       systemd.services.egress = proxyService
         "${egressProxy}/bin/egress-proxy -config ${proxyCfg}"
@@ -240,6 +261,33 @@ pkgs.testers.runNixOSTest {
         audit = node.succeed(f"cat /tmp/{node.name}-audit.jsonl")
         assert f'"host":"127.0.0.1","port":{port},"path":"","decision":"host_local"' in audit, \
             f"{node.name} did not refuse its own loopback as host_local: {audit!r}"
+
+    # --- a closed tunnel: CONNECT to the /closed endpoint's host is refused
+    #     although the allowlist grants client:22 ---
+    client.succeed(
+        "curl -sv -x http://proxy:3128 https://client:22/ >/tmp/closed.log 2>&1 || true; "
+        "grep -q '403' /tmp/closed.log"
+    )
+    assert '"host":"client","port":22,"path":"","decision":"deny"' in proxy.succeed("cat /tmp/proxy-audit.jsonl"), \
+        "closed tunnel was not denied"
+
+    # --- a forge endpoint: method and * rules, Basic auth from the host's key
+    #     replacing the guest's own ---
+    code = client.succeed(
+        "curl -s -o /dev/null -w '%{http_code}' -H 'authorization: Bearer guest-own' "
+        "http://proxy:3128/forge/team/app.git/info/refs"
+    )
+    assert code == "200", f"granted forge path returned {code}, want 200"
+    seen = upstream.succeed("cat /tmp/seen")
+    assert "/team/app.git/info/refs x-api-key=None authorization=Basic eC1hY2Nlc3MtdG9rZW46aG9zdC1oZWxkLWtleQ==" in seen, \
+        f"upstream did not see the Basic credential: {seen!r}"
+    assert "guest-own" not in seen, f"the guest's credential was not stripped: {seen!r}"
+    for method, denied in [("POST", "/team/app.git/git-receive-pack"), ("POST", "/team/app.git/info/refs"),
+                           ("GET", "/Team/app.git/info/refs")]:
+        code = client.succeed(
+            f"curl -s -o /dev/null -w '%{{http_code}}' -X {method} http://proxy:3128/forge{denied}"
+        )
+        assert code == "403", f"{method} {denied} returned {code}, want 403"
 
     # --- chaining: every upstream dial went through corp, so corp's audit log
     #     holds both legs. This is the corporate-upstream-proxy path, verified

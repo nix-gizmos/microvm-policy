@@ -335,9 +335,10 @@ A log that cannot be read is never clean: an audit run should treat 65 and
 `nix flake check` runs the proxy's Go unit tests, the `egress-report`
 summariser against a synthesised capture and its verdict against synthesised
 audit logs, a multi-node `nixosTest` (`egress-integration`) that drives the
-real proxy — reverse-proxy strip/inject, path allowlist, `CONNECT` allow/deny
-with port grants, host-local refusal in both modes, upstream-proxy chaining,
-a session budget, and `verdict` on
+real proxy — reverse-proxy strip/inject, path allowlist, method and `*`
+rules with Basic auth on a forge endpoint, `CONNECT` allow/deny with port
+grants and a closed tunnel, host-local refusal in both modes, upstream-proxy
+chaining, a session budget, and `verdict` on
 its real log —
 across four VMs, and one (`guest-pod-network`) that
 runs the guest module without slirp: policy as instance data, the proxy
