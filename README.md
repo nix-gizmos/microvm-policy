@@ -197,6 +197,31 @@ matched, and sent upstream as what they decode to. Bodies stream in both
 directions: no buffering and no size limit (a git pack passes), and
 `Expect: 100-continue` works.
 
+### How the credential is sent: `header`, `authScheme`, `authUser`
+
+The key held on the host (`keyEnv` or `keyFile`) replaces whatever
+credential the client sent: `Authorization`, `X-Api-Key`, `Cookie` and
+`Proxy-Authorization` are stripped before it is added. `header` names where
+it goes. Any header but `authorization` carries the key as it is
+(`x-api-key`, `x-goog-api-key`, …). For `authorization`, `authScheme` picks
+the form:
+
+| `authScheme` | Sent | For |
+|--------------|------|-----|
+| `bearer` (default) | `Authorization: Bearer <key>` | OpenAI, most APIs |
+| `basic` | `Authorization: Basic base64(<authUser>:<key>)` | git over HTTPS: GitHub (`authUser: "x-access-token"`), Forgejo (the account name) |
+| `token` | `Authorization: token <key>` | the Gitea/Forgejo API |
+
+`authUser` is required with `basic` and refused otherwise; `authScheme` and
+`authUser` are refused on any header but `authorization`.
+
+```json
+{ "prefix": "/forge", "upstream": "https://forgejo.example",
+  "keyEnv": "FORGE_TOKEN", "header": "authorization",
+  "authScheme": "basic", "authUser": "agent-bot",
+  "allowedPaths": ["GET /team/app.git/info/refs", "POST /team/app.git/git-upload-pack$"] }
+```
+
 ### Session budget for a model-API endpoint
 
 An endpoint can cap what one proxy process — one session — spends on it, and

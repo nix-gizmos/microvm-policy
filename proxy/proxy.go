@@ -312,7 +312,7 @@ func (ep *Endpoint) injectCredential(out *http.Request) error {
 		out.Header.Del(h)
 	}
 	if ep.Header == "authorization" {
-		out.Header.Set("Authorization", "Bearer "+key)
+		out.Header.Set("Authorization", ep.authorization(key))
 	} else {
 		out.Header.Set(ep.Header, key) // Set canonicalises the name
 	}

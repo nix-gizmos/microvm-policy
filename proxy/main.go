@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -63,8 +64,18 @@ type Endpoint struct {
 	// credential it held before.
 	KeyFile string `json:"keyFile"`
 	// Header names the credential header: "x-api-key",
-	// "x-goog-api-key", … — or "authorization", sent as a Bearer token.
+	// "x-goog-api-key", … (the key is its value) — or "authorization",
+	// sent in AuthScheme.
 	Header string `json:"header"`
+	// AuthScheme is how the key is sent in an "authorization" header:
+	// "bearer" (the default: "Bearer <key>"), "basic" ("Basic
+	// base64(<AuthUser>:<key>)", e.g. GitHub git over HTTPS with the user
+	// x-access-token, Forgejo with the account name) or "token" ("token
+	// <key>", Gitea and Forgejo). Only valid with header "authorization".
+	AuthScheme string `json:"authScheme"`
+	// AuthUser is the fixed user name AuthScheme "basic" sends; only valid
+	// with it, and required by it.
+	AuthUser string `json:"authUser"`
 	// AllowedPaths are the rules (rules.go): the requests permitted once
 	// Prefix is stripped. "/v1/messages" covers that path and everything
 	// below it, "/v1/messages$" only the exact path; an optional method
@@ -229,8 +240,8 @@ func (ep *Endpoint) init() error {
 		return fmt.Errorf("upstream must be an origin like https://api.example.com, got %q", ep.Upstream)
 	}
 	ep.upstreamURL = u
-	if !isLowerHeaderName(ep.Header) {
-		return fmt.Errorf("header must be a lowercase header name like \"x-api-key\" or \"authorization\", got %q", ep.Header)
+	if err := ep.initHeader(); err != nil {
+		return err
 	}
 	if err := validateAllowedPaths(ep.AllowedPaths); err != nil {
 		return err
@@ -263,4 +274,58 @@ func parseOrigin(s string) (*url.URL, bool) {
 
 func isLowerHeaderName(h string) bool {
 	return h != "" && !strings.ContainsAny(h, " :") && h == strings.ToLower(h)
+}
+
+// Authorization schemes an endpoint can send its key in.
+const (
+	schemeBearer = "bearer"
+	schemeBasic  = "basic"
+	schemeToken  = "token"
+)
+
+// initHeader checks Header, AuthScheme and AuthUser, and settles the
+// default scheme.
+func (ep *Endpoint) initHeader() error {
+	if !isLowerHeaderName(ep.Header) {
+		return fmt.Errorf("header must be a lowercase header name like \"x-api-key\" or \"authorization\", got %q", ep.Header)
+	}
+	if ep.Header != "authorization" {
+		if ep.AuthScheme != "" || ep.AuthUser != "" {
+			return fmt.Errorf("authScheme and authUser apply to header \"authorization\" only; %q carries the key as it is", ep.Header)
+		}
+		return nil
+	}
+	if ep.AuthScheme == "" {
+		ep.AuthScheme = schemeBearer
+	}
+	switch ep.AuthScheme {
+	case schemeBasic:
+		return basicUserError(ep.AuthUser)
+	case schemeBearer, schemeToken:
+		if ep.AuthUser != "" {
+			return fmt.Errorf("authUser applies to authScheme \"basic\" only, not %q", ep.AuthScheme)
+		}
+		return nil
+	}
+	return fmt.Errorf("authScheme must be \"bearer\", \"basic\" or \"token\", got %q", ep.AuthScheme)
+}
+
+// authorization is the Authorization header value that sends key.
+func (ep *Endpoint) authorization(key string) string {
+	switch ep.AuthScheme {
+	case schemeBasic:
+		return "Basic " + base64.StdEncoding.EncodeToString([]byte(ep.AuthUser+":"+key))
+	case schemeToken:
+		return "token " + key
+	}
+	return "Bearer " + key
+}
+
+// basicUserError says why u cannot be scheme basic's user name, or nil.
+// RFC 7617: the user-id cannot contain a colon.
+func basicUserError(u string) error {
+	if u == "" || strings.ContainsAny(u, ":\r\n") {
+		return fmt.Errorf("authScheme \"basic\" needs authUser, a user name without a colon, got %q", u)
+	}
+	return nil
 }
