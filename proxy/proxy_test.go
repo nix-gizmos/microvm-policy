@@ -176,10 +176,11 @@ func TestEndpointPathAllowlist(t *testing.T) {
 
 	t.Run("dot-dot cannot escape the allowed subtree", func(t *testing.T) {
 		ts, _ := newTestProxy(t, "enforce", "", []*Endpoint{anthropicEndpoint(t, backend.URL)})
-		// Sent raw: the Go client would clean the path before it left.
+		// Sent raw: the Go client would clean the path before it left. Refused
+		// as not canonical, rather than cleaned to /v1/files and matched.
 		resp := rawRequest(t, ts.URL, "GET /anthropic/v1/messages/../files HTTP/1.1\r\nHost: x\r\n\r\n", nil)
-		if resp.StatusCode != http.StatusForbidden {
-			t.Fatalf("status = %d, want 403 for the cleaned path /v1/files", resp.StatusCode)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400 for a path that is not canonical", resp.StatusCode)
 		}
 	})
 }

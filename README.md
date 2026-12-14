@@ -16,9 +16,9 @@ needs — stays in the consumer.
 
 - **`proxy/`** — the egress proxy (Go, standard library only). An opaque
   `CONNECT` forward proxy with a host\:port allowlist, a reverse-proxy leg for
-  LLM endpoints that strips client-supplied credentials and injects the key
-  held on the host (path-allowlisted: a grant covers its subtree, or with a
-  trailing `$` only the exact path; no TLS interception) — from an
+  credentialed endpoints (a model API, a git forge, a registry) that strips
+  client-supplied credentials and injects the key held on the host
+  (rule-allowlisted by method and path, see below; no TLS interception) — from an
   environment variable, or from a file a refresher renews (`keyFile`, with an
   `expires_at`; a missing or expired file refuses the request), upstream-proxy
   chaining, and a one-line-per-decision JSONL audit log. Modes: `enforce`
@@ -152,6 +152,50 @@ A refusal answers **403** and is audited with its own decision, `host_local`,
 not as an allowlist `deny`. Private ranges (`10/8`, `172.16/12`,
 `192.168/16`, `fc00::/7`) are not host-local: intranet hosts are legitimate
 allowlist entries.
+
+### Endpoint rules: `allowedPaths`
+
+An endpoint admits only the requests its rules grant; everything else is
+denied (403). A rule is an optional method and a path:
+
+```
+rule = [ METHOD whitespace ] /path [ $ ]
+```
+
+- `/v1/messages` grants that path and everything below it; `/v1/messages$`
+  only that exact path.
+- `POST /v1/messages$` grants it for that method only (uppercase, compared
+  exactly: `GET` does not grant `HEAD`). Without a method a rule grants every
+  method, so rules written before methods existed are unchanged.
+- `*` is one whole path segment, never empty, never two: `/team/*/info/refs`
+  admits `/team/app.git/info/refs`, not `/team/info/refs` or
+  `/team/a/b/info/refs`. `/*/*/…` scopes a forge rule to the host, `/team/*/…`
+  to an owner.
+- Matching is case-sensitive. Forgejo resolves owner and repository
+  case-insensitively, so a variant in another case is denied, never admitted
+  outside the grant.
+- A rule must be a clean absolute path below the root (no trailing `/`, no
+  `.` or `..` segments, no `//`, no `%`, `\` or whitespace in the path, `*` only
+  as a whole segment), or the config is refused at load.
+
+Git over smart HTTP, push to one repository (drop the last rule for read-only):
+
+```json
+"allowedPaths": [
+  "GET /team/app.git/info/refs",
+  "POST /team/app.git/git-upload-pack$",
+  "POST /team/app.git/git-receive-pack$"
+]
+```
+
+The request path is matched as the upstream will read it, so it must be
+canonical: one containing `..` or `.` segments, `//`, a trailing `/`, a
+percent-encoded `/`, `\`, `.` or `%`, a backslash or a control character is
+refused with **400** in both modes (audited `deny`; shadow does not forward it
+either) rather than cleaned and matched. Other percent-encodings are decoded,
+matched, and sent upstream as what they decode to. Bodies stream in both
+directions: no buffering and no size limit (a git pack passes), and
+`Expect: 100-continue` works.
 
 ### Session budget for a model-API endpoint
 

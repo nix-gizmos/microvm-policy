@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -237,17 +236,23 @@ var credentialHeaders = []string{
 }
 
 func (p *Proxy) serveEndpoint(ep *Endpoint, w http.ResponseWriter, r *http.Request) {
-	// path.Clean defeats /../ hops out of the allowed subtree; the server
-	// hands us the path decoded, so encoded dots are already visible here.
-	rest := path.Clean("/" + strings.TrimPrefix(r.URL.Path, ep.Prefix))
+	// A path the rules would have to be matched against after rewriting is
+	// refused, in both modes: a /../ hop, an encoded slash or dot can mean
+	// one thing here and another upstream. Shadow does not forward it either.
+	rest, err := canonicalPath(r, ep.Prefix)
+	if err != nil {
+		p.log("api", ep.upstreamURL.Host, 0, strings.TrimPrefix(r.URL.EscapedPath(), ep.Prefix), "deny")
+		http.Error(w, fmt.Sprintf("egress-proxy: %s %s refused: %v — send the canonical path", r.Method, r.URL.EscapedPath(), err), http.StatusBadRequest)
+		return
+	}
 	// The budget, once the path is granted: a request it refuses never goes
 	// upstream.
-	decision, refusal := ep.budgetDecision(rest, p.decide(pathAllowed(ep.AllowedPaths, rest)))
+	decision, refusal := ep.budgetDecision(rest, p.decide(pathAllowed(ep.AllowedPaths, r.Method, rest)))
 	p.log("api", ep.upstreamURL.Host, 0, rest, decision)
 	switch decision {
 	case "deny":
 		http.Error(w, fmt.Sprintf(
-			"egress-proxy: %s %s denied: allowed paths on %s are %s — the path allowlist is a capability grant; extend the proxy config if this endpoint is genuinely needed",
+			"egress-proxy: %s %s denied: the rules on %s are %s — the path allowlist is a capability grant; extend the proxy config if this endpoint is genuinely needed",
 			r.Method, rest, ep.upstreamURL.Host, strings.Join(ep.AllowedPaths, ", ")),
 			http.StatusForbidden)
 		return
@@ -366,25 +371,6 @@ func (p *Proxy) forwardMetered(ep *Endpoint, w http.ResponseWriter, out *http.Re
 func notSent(err error) bool {
 	var op *net.OpError
 	return errors.Is(err, errHostLocal) || (errors.As(err, &op) && op.Op == "dial")
-}
-
-// pathAllowed grants "/v1/messages" and everything below it, but
-// "/v1/messages$" only that exact path: a subtree can hold endpoints the
-// grant never meant, such as /v1/messages/batches, which stores results
-// for later retrieval.
-func pathAllowed(allowed []string, rest string) bool {
-	for _, a := range allowed {
-		if exact, ok := strings.CutSuffix(a, "$"); ok {
-			if rest == exact {
-				return true
-			}
-			continue
-		}
-		if rest == a || strings.HasPrefix(rest, a+"/") {
-			return true
-		}
-	}
-	return false
 }
 
 // --- plain-HTTP forward proxying (absolute-form requests) ---
