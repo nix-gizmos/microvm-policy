@@ -213,6 +213,12 @@ func (p *Proxy) newTransport() http.RoundTripper {
 		// A custom DialContext would otherwise turn HTTP/2 off.
 		ForceAttemptHTTP2: true,
 		Proxy: func(r *http.Request) (*url.URL, error) {
+			// A host-local name or literal is refused here, direct or
+			// chained, so it is answered host_local even when it does not
+			// resolve (the dial-time check needs an address).
+			if p.hostLocalTarget(r.URL.Hostname()) {
+				return nil, fmt.Errorf("%s is %w", r.URL.Hostname(), errHostLocal)
+			}
 			if p.upstreamProxy == nil {
 				return nil, nil
 			}
@@ -260,4 +266,24 @@ func (p *Proxy) auditHostLocal(err error, kind, host string, port int, pathStr s
 	if errors.Is(err, errHostLocal) {
 		p.log(kind, host, port, pathStr, "host_local")
 	}
+}
+
+// asciiTarget holds when a CONNECT or forwarding target is plain printable
+// ASCII. net/http maps a non-ASCII name to ASCII (IDNA) only after the proxy
+// has judged it — fullwidth digits become an IP literal such as
+// 169.254.169.254 in the CONNECT line an upstream proxy receives — so the
+// allowlist and the host-local check would judge one name and the upstream
+// would be sent another. Clients send internationalised names as A-labels
+// (punycode), which are ASCII.
+func asciiTarget(host string) bool {
+	for i := range len(host) {
+		if c := host[i]; c <= ' ' || c >= 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func nonASCIIMsg(what, host string) string {
+	return fmt.Sprintf("egress-proxy: %s refused: the target %q is not plain ASCII — send an internationalised name in its A-label (punycode) form", what, host)
 }

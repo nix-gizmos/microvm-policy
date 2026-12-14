@@ -137,6 +137,10 @@ allowlist cannot grant them, and the shadow rung does not relax it:
   reverse-proxied endpoints' upstreams.
 - `localhost`, names below it, and IP literals — the legacy IPv4 forms too
   (`127.1`, `2130706433`) — are refused before the allowlist is consulted.
+- A `CONNECT` or forwarding target that is not plain ASCII is refused with
+  **400** in both modes (audited `deny`): Go maps such a name to ASCII only
+  after the checks, so fullwidth digits would reach an upstream proxy as
+  `169.254.169.254`. Clients send internationalised names as punycode.
 - With an upstream proxy in the host environment (`HTTPS_PROXY`), that proxy
   resolves and connects, and may itself listen on loopback (cntlm, px) — the
   leg to it is not refused. The target is checked before `CONNECT` goes

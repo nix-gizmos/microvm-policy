@@ -97,6 +97,12 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 	host, port := splitHostPort(r.Host, 443)
+	// ⛔ Refused in BOTH modes: judged as sent, or not at all.
+	if !asciiTarget(host) {
+		p.log("connect", host, port, "", "deny")
+		http.Error(w, nonASCIIMsg("CONNECT "+r.Host, host), http.StatusBadRequest)
+		return
+	}
 	// ⛔ Refused in BOTH modes, before the allowlist: no entry grants it.
 	if p.hostLocalTarget(host) {
 		p.log("connect", host, port, "", "host_local")
@@ -385,6 +391,12 @@ func pathAllowed(allowed []string, rest string) bool {
 
 func (p *Proxy) serveForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	host, port := splitHostPort(r.URL.Host, 80)
+	// ⛔ Refused in BOTH modes: judged as sent, or not at all.
+	if !asciiTarget(host) {
+		p.log("http", host, port, r.URL.Path, "deny")
+		http.Error(w, nonASCIIMsg(r.Method+" "+r.URL.String(), host), http.StatusBadRequest)
+		return
+	}
 	// ⛔ Refused in BOTH modes, before the allowlist: no entry grants it.
 	if p.hostLocalTarget(host) {
 		p.log("http", host, port, r.URL.Path, "host_local")

@@ -353,3 +353,55 @@ func TestChainedEndpointRefusesHostLocalUpstream(t *testing.T) {
 		t.Errorf("chained endpoint not audited host_local:\n%s", audit)
 	}
 }
+
+// net/http maps a non-ASCII target to ASCII (IDNA) only after the proxy has
+// judged it: fullwidth digits become 169.254.169.254 in the CONNECT line an
+// upstream proxy receives. A target that is not plain ASCII is refused, in
+// both modes, before anything is sent upstream.
+func TestNonASCIITargetRefused(t *testing.T) {
+	const fullwidth = "１６９.２５４.１６９.２５４"
+	for _, mode := range []string{"enforce", "log"} {
+		t.Run(mode, func(t *testing.T) {
+			upstream, seen := fakeUpstreamProxy(t)
+			ts, audit, p := newGuardedProxy(t, mode, fullwidth+":443\n"+fullwidth+":80\n", nil)
+			chainThrough(t, ts, upstream.URL)
+			p.lookupIP = fakeLookup
+
+			// The Host header is ASCII: net/http's server only validates
+			// that one, not the request target.
+			for _, req := range []struct{ raw, method string }{
+				{"CONNECT " + fullwidth + ":443 HTTP/1.1\r\nHost: x\r\n\r\n", http.MethodConnect},
+				{"GET http://" + fullwidth + "/latest/meta-data/ HTTP/1.1\r\nHost: x\r\n\r\n", http.MethodGet},
+			} {
+				resp, _, _ := rawConn(t, ts.URL, req.raw, &http.Request{Method: req.method})
+				if resp.StatusCode != http.StatusBadRequest {
+					t.Errorf("%s to %s = %d, want 400", req.method, fullwidth, resp.StatusCode)
+				}
+			}
+			if got := seen.String(); got != "" {
+				t.Errorf("upstream proxy was sent %q, want nothing", got)
+			}
+			if n := strings.Count(audit.String(), `"decision":"deny"`); n != 2 {
+				t.Errorf("deny audited %d times, want 2:\n%s", n, audit)
+			}
+		})
+	}
+}
+
+// Direct routing (no upstream proxy) answers a host-local endpoint name with
+// 403 host_local even when it does not resolve, as with an upstream proxy.
+func TestEndpointHostLocalNameWithoutResolution(t *testing.T) {
+	for _, host := range []string{"api.localhost", "127.1"} {
+		t.Run(host, func(t *testing.T) {
+			ep := anthropicEndpoint(t, "http://"+host)
+			ts, audit, _ := newGuardedProxy(t, "enforce", "", []*Endpoint{ep})
+			code, body := get(t, ts.URL+"/anthropic/v1/messages")
+			if code != http.StatusForbidden || !strings.Contains(body, "host's own addresses") {
+				t.Errorf("endpoint on %s = %d %q, want 403 naming the host's own addresses", host, code, body)
+			}
+			if !strings.Contains(audit.String(), `"decision":"host_local"`) {
+				t.Errorf("endpoint on %s not audited host_local:\n%s", host, audit)
+			}
+		})
+	}
+}
