@@ -87,7 +87,8 @@
     in
     {
       # The whole reusable layer. A consumer imports nixosModules.default and
-      # uses packages.{egress-proxy,egress-report} in its launcher glue; it
+      # uses packages.{egress-proxy,egress-report} in its launcher glue
+      # (host-loopback-probe is the guest's check on its own, for tests); it
       # sets the microvmPolicy.* options (modules/policy.nix) to its own
       # layout, and computes its allowlist from ./allowlists/common.txt plus
       # whatever workload-specific hosts it knows.
@@ -101,6 +102,9 @@
       packages = forAllSystems (pkgs: {
         egress-proxy = mkEgressProxy pkgs;
         egress-report = mkEgressReport pkgs;
+        # The guest's boot-time host-loopback check (modules/egress.nix), on its
+        # own: probes host:port targets in parallel, exit 1 if any answers.
+        host-loopback-probe = pkgs.callPackage ./nix/host-loopback-probe.nix { };
         default = self.packages.${pkgs.stdenv.hostPlatform.system}.egress-proxy;
       });
 
@@ -154,6 +158,12 @@
           # The workspace guard in its opt-out shape: repoDepth + AppArmor,
           # existing and cloned-after-boot repositories, guarded vs opted out.
           workspace-guard = import ./tests/workspace-guard.nix { inherit pkgs lib; };
+          # The boot-time host-loopback check: a target that answers fails it
+          # before any login; refused, dropped (timeout) or none: it passes.
+          host-loopback-probe = import ./tests/host-loopback-probe.nix { inherit pkgs lib; };
+          # The probe on its own: what it refuses, what it cannot probe (it
+          # fails closed), refused and answering targets.
+          host-loopback-probe-cli = import ./tests/host-loopback-probe-cli.nix { inherit pkgs lib; };
           # The guest units a login waits for, read off the evaluated config.
           login-ordering = import ./tests/login-ordering.nix {
             inherit pkgs lib;

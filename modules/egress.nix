@@ -2,7 +2,9 @@
 # The host half — the seal itself and the proxy — lives outside the guest;
 # this module only makes the guest behave well inside a sealed network.
 # Everything here is inert under open/monitor/alert: the mode is read from
-# the policy state file at boot.
+# the policy state file at boot. The one exception is the host-loopback
+# check (host-loopback-probe), which runs in any mode the state file names
+# probe targets for (HOST_LOOPBACK_PROBE).
 #
 # The seal is the platform's, and this module does not care which one it is:
 #
@@ -29,6 +31,7 @@ let
   addrLine = "addr=$(${pkgs.gnused}/bin/sed -n 's/^EGRESS_PROXY_ADDR=//p' ${cfg.stateFile} | tail -n1)";
   addrFallback = lib.optionalString (ecfg.proxyAddress != null)
     "\n[ -n \"$addr\" ] || addr=${lib.escapeShellArg ecfg.proxyAddress}";
+  hostLoopbackProbe = pkgs.callPackage ../nix/host-loopback-probe.nix { };
 in
 {
   imports = [ ./policy.nix ];
@@ -115,6 +118,16 @@ in
       type = lib.types.ints.positive;
       default = 10;
       description = "Seconds the seal self-test waits for the proxy to answer (its positive control) before it fails as inconclusive.";
+    };
+    hostLoopbackProbeTimeout = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 2;
+      description = ''
+        Seconds the boot-time host-loopback check (HOST_LOOPBACK_PROBE in the
+        state file) gives each probe to connect. The probes run in parallel,
+        so this bounds the whole check: a network that drops what leads
+        nowhere, rather than refusing it, costs one timeout at boot.
+      '';
     };
     noProxy = lib.mkOption {
       type = lib.types.listOf lib.types.str;
@@ -255,6 +268,68 @@ in
           fi
         done
         echo "egress-seal: verified — the proxy at $addr answers, direct connections to $(echo $probes | tr '\n' ' ')are blocked"
+      '';
+    };
+
+    # Boot-time host-loopback check, for networks that are not sealed but
+    # must still keep the host's loopback out of the guest's reach (a
+    # user-mode network that could map its gateway there). The platform puts
+    # a listener on the host's loopback and names, in HOST_LOOPBACK_PROBE in
+    # the state file (comma-separated host:port, IPv6 in brackets), the
+    # addresses under which the guest would reach it if the loopback were
+    # mapped. None of them may connect: a refusal, a timeout or no route is
+    # the expected outcome, and a network that drops such connections costs
+    # one timeout, as the probes run in parallel. No HOST_LOOPBACK_PROBE: the
+    # platform asks for no check (the loopback is open on purpose, or the
+    # seal covers it), and the unit does nothing.
+    #
+    # Like the seal self-test, a target that answers, or one it cannot read,
+    # FAILS this unit (exit 1) and leaves /run/host-loopback-probe-failed with
+    # the reason, before any login: the consumer refuses to start the
+    # workload on either.
+    systemd.services.host-loopback-probe = {
+      description = "Verify that the host's loopback is out of the guest's reach";
+      after = [ "network-online.target" ] ++ cfg.stateAfter;
+      wants = [ "network-online.target" ];
+      before = [ "systemd-user-sessions.service" ];
+      wantedBy = [ "multi-user.target" ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+      };
+      script = ''
+        rm -f /run/host-loopback-probe-failed
+        probes=""
+        if [ -f ${cfg.stateFile} ]; then
+          probes=$(${pkgs.gnused}/bin/sed -n 's/^HOST_LOOPBACK_PROBE=//p' ${cfg.stateFile} | tail -n1)
+        fi
+        probes=$(echo "$probes" | tr ', ' '\n\n' | ${pkgs.gnused}/bin/sed '/^$/d')
+        if [ -z "$probes" ]; then
+          echo "host-loopback-probe: no HOST_LOOPBACK_PROBE in ${cfg.stateFile}, nothing to check"
+          exit 0
+        fi
+        rc=0
+        # One target per line, no spaces: safe to word-split.
+        result=$(${hostLoopbackProbe}/bin/host-loopback-probe -t ${toString ecfg.hostLoopbackProbeTimeout} $probes 2>&1) || rc=$?
+        case $rc in
+          0)
+            echo "host-loopback-probe: verified — $(echo $probes | tr '\n' ' ')did not connect (refused or no answer within ${toString ecfg.hostLoopbackProbeTimeout}s)" ;;
+          1)
+            {
+              echo "host-loopback-probe: FAILED — the host's loopback is reachable from this guest."
+              echo "A direct connection to a listener on it succeeded ($result), though the"
+              echo "network was meant to keep it out of reach."
+            } > /run/host-loopback-probe-failed
+            cat /run/host-loopback-probe-failed >&2
+            exit 1 ;;
+          *)
+            {
+              echo "host-loopback-probe: INCONCLUSIVE — HOST_LOOPBACK_PROBE in ${cfg.stateFile} could not be read, or a target could not be probed."
+              echo "$result"
+            } > /run/host-loopback-probe-failed
+            cat /run/host-loopback-probe-failed >&2
+            exit 1 ;;
+        esac
       '';
     };
 
