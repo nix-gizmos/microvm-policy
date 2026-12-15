@@ -183,7 +183,8 @@ startup, with an error naming the variable. A client's own
 ### The audit log's size: `auditLogMaxBytes`
 
 A guest that makes refused requests forever would grow the audit log
-(`auditLog`) on the host's disk without limit. It is capped at
+(`auditLog`, mode `0600`: an existing file is reset to it when the proxy opens
+it) on the host's disk without limit. It is capped at
 `auditLogMaxBytes` (default 64 MiB, counting what the file held when the
 proxy opened it; it must be positive). Past the cap the proxy stops writing
 decision lines and writes one line saying so,

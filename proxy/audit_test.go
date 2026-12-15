@@ -162,3 +162,26 @@ func TestAuditLogMaxBytesConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestAuditLogResetToOwnerOnly(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	if err := os.WriteFile(path, []byte("old\n"), 0o644); err != nil { //nolint:gosec // the loose mode under test
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o644); err != nil { //nolint:gosec // past the umask: the loose mode under test
+		t.Fatal(err)
+	}
+	if _, err := openAuditLog(path, 1000); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Errorf("existing audit log mode = %v, want 0600", info.Mode().Perm())
+	}
+	if raw, _ := os.ReadFile(path); string(raw) != "old\n" {
+		t.Errorf("existing content = %q, want it kept", raw)
+	}
+}

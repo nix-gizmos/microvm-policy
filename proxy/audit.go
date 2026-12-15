@@ -89,8 +89,8 @@ func (a *auditLog) state() auditState {
 }
 
 // openAuditLog opens the decision log: stderr, uncapped, when no path is
-// configured; otherwise the file, appended to, capped at maxBytes counting
-// what it already holds.
+// configured; otherwise the file, appended to, mode 0600, capped at maxBytes
+// counting what it already holds.
 func openAuditLog(path string, maxBytes int64) (*auditLog, error) {
 	if path == "" {
 		return &auditLog{w: os.Stderr}, nil
@@ -103,6 +103,16 @@ func openAuditLog(path string, maxBytes int64) (*auditLog, error) {
 	if err != nil {
 		_ = f.Close()
 		return nil, fmt.Errorf("audit log: %w", err)
+	}
+	// An existing log keeps the mode it had: OpenFile's 0600 applies only to
+	// a new one. The log names every host the session asked for, so it is
+	// reset to owner-only (a FIFO or device someone points it at is left
+	// alone).
+	if info.Mode().IsRegular() && info.Mode().Perm() != 0o600 {
+		if err := f.Chmod(0o600); err != nil {
+			_ = f.Close()
+			return nil, fmt.Errorf("audit log: %w", err)
+		}
 	}
 	return &auditLog{w: f, max: maxBytes, size: info.Size()}, nil
 }
