@@ -165,6 +165,20 @@ spend the session's credentials and budget. `listen` decides who that is.
   then say `unix:<path>`; a QEMU guest reaches the socket through a
   `guestfwd` that runs `socat - UNIX-CONNECT:<path>`.
 
+### Chaining through the host's proxy: `HTTPS_PROXY`
+
+With `HTTPS_PROXY` (or `https_proxy`) in the proxy's environment, `CONNECT`
+tunnels and the endpoints' upstreams go through that proxy; plain-HTTP
+forwarding goes through `HTTP_PROXY`, and `NO_PROXY` exempts hosts, as in
+any Go program. Credentials in the proxy URL
+(`http://user:pass@proxy.corp:3128`, percent-encoded) are sent as
+`Proxy-Authorization: Basic` on every leg, the tunnel's `CONNECT` included,
+and an `https://` proxy is spoken to over TLS, its certificate checked
+against the system roots. Only `http://` and `https://` proxies can carry a
+`CONNECT` tunnel: a `socks5://` or `socks5h://` `HTTPS_PROXY` is refused at
+startup, with an error naming the variable. A client's own
+`Proxy-Authorization` (meant for this proxy) is never passed on.
+
 ### The audit log's size: `auditLogMaxBytes`
 
 A guest that makes refused requests forever would grow the audit log

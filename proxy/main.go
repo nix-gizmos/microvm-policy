@@ -197,6 +197,9 @@ func load(path string) (*Proxy, *Config, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	if err := checkProxyEnv(os.Getenv); err != nil {
+		return nil, nil, err
+	}
 	allow, err := loadAllowlist(cfg.AllowlistFile)
 	if err != nil {
 		return nil, nil, err
