@@ -121,10 +121,9 @@ type Endpoint struct {
 	// for user-defined endpoints in microvm-policy#23, on purpose: the
 	// default is the consumer's to choose, per endpoint, and configs written
 	// before the field existed keep their meaning. agent-vm, which generates
-	// this config, sets "closed" for the endpoints a user defines and "open"
-	// for the built-in model endpoints, whose hosts Claude Code also calls
-	// through the tunnel (feature flags, telemetry, mcp-proxy; see
-	// microvm-policy#14).
+	// this config, sets "closed" for the endpoints a user defines and for
+	// Claude's built-in one (api.anthropic.com, since microvm-policy#14), and
+	// "open" for Gemini's and Codex's built-in endpoints.
 	Tunnel string `json:"tunnel"`
 
 	upstreamURL *url.URL

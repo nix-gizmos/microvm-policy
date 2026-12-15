@@ -1,7 +1,8 @@
-# egress-report — summarize or live-watch a claude-vm egress capture.
+# egress-report — summarize or live-watch an agent-vm egress capture.
 #
 # Input is the pcap that QEMU's filter-dump object writes when the launcher
-# runs with EGRESS_POLICY=monitor or =alert (see mkRunnerScript in flake.nix).
+# runs with EGRESS_POLICY=monitor or =alert (see mkRunnerScript in agent-vm's
+# flake.nix).
 # This is observation only: nothing in here can block traffic. Attribution
 # comes from DNS queries/answers and TLS SNI, so traffic to a hardcoded IP —
 # or with an encrypted ClientHello — shows up under "no observed hostname"

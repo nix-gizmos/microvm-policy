@@ -169,7 +169,7 @@ The check is also `packages.host-loopback-probe`, on its own;
 `tests/host-loopback-probe.nix` runs it.
 
 For a complete consumer, see
-[claude-microvm](https://github.com/nix-gizmos/agent-vm): its
+[agent-vm](https://github.com/nix-gizmos/agent-vm): its
 `flake.nix` imports the modules, builds the per-agent allowlists on top of
 `common.txt`, and its launcher seals the VM's netdev and runs `egress-proxy`
 and `egress-report` on the host.
@@ -355,10 +355,9 @@ host to the allowlist: the endpoint is then bypassable.
 
 **Absent means `open`.** The proxy keeps configs written before the field
 existed as they were, and leaves the default to whoever generates the config.
-agent-vm sets `closed` for the endpoints a user defines, and `open` for the
-built-in model endpoints: Claude Code also calls `api.anthropic.com` through
-the tunnel (feature flags, telemetry, mcp-proxy), so closing it breaks Claude
-until those calls go through the endpoint (microvm-policy#14).
+agent-vm sets `closed` for the endpoints a user defines and, since
+microvm-policy#14, for Claude's built-in endpoint (`api.anthropic.com`); it
+leaves Gemini's and Codex's built-in endpoints `open`.
 
 ### Session budget for a model-API endpoint
 

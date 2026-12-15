@@ -8,7 +8,7 @@
 #
 # The seal is the platform's, and this module does not care which one it is:
 #
-#   - microvm.nix (claude-microvm): QEMU's user-mode netdev with restrict=on
+#   - microvm.nix (agent-vm): QEMU's user-mode netdev with restrict=on
 #     and one guestfwd hole to a host-side proxy; slirp's resolver at
 #     10.0.2.3. These are the defaults.
 #   - a platform that owns the hypervisor (KubeVirt on a pod network): a
@@ -242,7 +242,7 @@ in
         #
         # Any failure or inconclusive result FAILS this unit (exit 1) and
         # leaves /run/egress-seal-failed with the reason: the consumer's loud
-        # stop (claude-microvm's login shell, vdesk's Lumen) keys off either.
+        # stop (agent-vm's login shell, vdesk's Lumen) keys off either.
         rm -f /run/egress-seal-failed
         seal_fail() {
           {
