@@ -395,9 +395,12 @@ func (p *Proxy) serveForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	for _, h := range hopHeaders {
 		out.Header.Del(h)
 	}
-	// No credential handling here: like the CONNECT tunnel, third-party
-	// traffic passes untouched — the proxy manages credentials only for the
-	// endpoints it owns.
+	// Proxy-Authorization is meant for this proxy, not the next hop: it
+	// never travels on (an upstream proxy's own comes from its URL, added
+	// by the transport). Otherwise no credential handling here: like the
+	// CONNECT tunnel, third-party traffic passes untouched — the proxy
+	// manages credentials only for the endpoints it owns.
+	out.Header.Del("Proxy-Authorization")
 	p.auditHostLocal(p.roundTrip(w, out, nil), "http", host, port, r.URL.Path)
 }
 

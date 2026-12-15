@@ -670,3 +670,28 @@ func TestEndpointAuthSchemeRejects(t *testing.T) {
 		})
 	}
 }
+
+func TestForwardHTTPStripsProxyAuthorization(t *testing.T) {
+	seen := make(chan string, 1)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen <- r.Header.Get("Proxy-Authorization") + "|" + r.Header.Get("Authorization")
+	}))
+	defer backend.Close()
+	ts, _ := newTestProxy(t, "enforce", strings.TrimPrefix(backend.URL, "http://")+"\n", nil)
+	// Credentials in the proxy URL: the client sends them to this proxy as
+	// Proxy-Authorization on every plain-HTTP request.
+	proxyURL, _ := url.Parse(ts.URL)
+	proxyURL.User = url.UserPassword("guest", "planted")
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+	req, _ := http.NewRequest(http.MethodGet, backend.URL+"/x", nil)
+	req.Header.Set("Authorization", "Bearer for-the-origin")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	// The origin's own Authorization is third-party traffic and passes.
+	if got := <-seen; got != "|Bearer for-the-origin" {
+		t.Errorf("backend saw Proxy-Authorization|Authorization = %q, want only the origin's", got)
+	}
+}
