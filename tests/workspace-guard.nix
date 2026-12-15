@@ -28,7 +28,8 @@
 #     (the root's, beyond repoDepth, too), filter and textconv commands
 #     (relative, behind an interpreter, absolute; a submodule's against its
 #     own checkout), include.path and includeIf files and what they name;
-#     not the checkout for a hooksPath of ".", nor what lies outside the
+#     quoted and escaped command paths; not the checkout for a hooksPath
+#     of ".", nor the directory holding one (".."), nor what lies outside the
 #     workspace;
 #   - repository cloned after boot: clone and an ordinary commit work; a
 #     hook (write, mkdir, rename onto, hard link, symlink), .envrc, .mcp.json,
@@ -143,6 +144,11 @@ let
           echo '#!/bin/sh' > "/ws/team/old/$f"
         done
         echo '#!/bin/sh' > /srv/src/outside
+        # Command paths a plain split would cut: quoted, and escaped.
+        echo '#!/bin/sh' > "/ws/team/old/tools/my conv"
+        echo '#!/bin/sh' > "/ws/team/old/tools/esc conv"
+        git -C /ws/team/old config filter.quoted.clean '"./tools/my conv" --flag'
+        git -C /ws/team/old config diff.esc.textconv 'sh tools/esc\ conv'
         git -C /ws/team/old config core.hooksPath ci/hooks
         git -C /ws/team/old config filter.clean.clean "./scripts/clean --flag"
         git -C /ws/team/old config filter.smudge.smudge "sh tools/smudge"
@@ -164,6 +170,8 @@ let
         git -C /ws/deep/a/b/wsmain config core.hooksPath rootci/hooks
         # A hooksPath naming the checkout itself must not make it read-only.
         git -C "/ws/team/my repo" config core.hooksPath .
+        # Nor one naming a directory that holds the checkout.
+        git -C "/ws/team/repo[ab]" config core.hooksPath ..
         # A repository under vendor/ at the workspace root: skipped.
         git init -q /ws/vendor/dep
         chown -R agent:users /ws
@@ -267,9 +275,10 @@ pkgs.testers.runNixOSTest {
         named = ("team/old/ci/hooks", "team/old/scripts/clean", "team/old/tools/smudge",
                  "team/old/tools/conv", "team/shared.gitconfig", "team/old/tools/incconv",
                  "team/cond.gitconfig", "team/old/tools/condclean",
-                 "team/old/sub/subclean", "rootci/hooks")
+                 "team/old/sub/subclean", "rootci/hooks",
+                 "team/old/tools/my conv", "team/old/tools/esc conv")
         for p in named:
-            guarded.succeed(f"findmnt -no OPTIONS /ws/{p} | grep -qw ro")
+            guarded.succeed(f"findmnt -no OPTIONS '/ws/{p}' | grep -qw ro")
         # By the bind (EROFS), not AppArmor: no deny pattern covers these.
         for p in ("team/old/ci/hooks/pre-commit", "team/old/scripts/clean", "team/old/tools/incconv",
                   "team/old/sub/subclean", "team/shared.gitconfig"):
@@ -280,6 +289,7 @@ pkgs.testers.runNixOSTest {
         # Not bound: the checkout itself (hooksPath "."), what lies outside
         # the workspace, a command on PATH, and the checkout's other files.
         guarded.fail("findmnt '/ws/team/my repo'")
+        guarded.fail("findmnt /ws/team")
         ok(guarded, "echo fine > \"team/my repo/notes.txt\"")
         guarded.fail("findmnt /srv/src/outside")
         guarded.fail("findmnt /ws/team/old/tools")

@@ -152,8 +152,9 @@ let
   # config file (include.path, includeIf.<cond>.path) that does. So each
   # config bound here is read, includes followed, and what those keys name
   # inside the workspace is bound too: the hooks directory, a command's
-  # executable (the first word with a "/" in it: `./scripts/clean --flag`,
-  # `sh tools/smudge`; a bare `git-lfs` is looked up on PATH), an included
+  # executable (the first word with a "/" in it, split as sh would, quotes
+  # and backslashes honoured: `./scripts/clean --flag`, `sh tools/smudge`,
+  # `"./tools/my conv"`; a bare `git-lfs` is looked up on PATH), an included
   # file. Relative paths resolve against the checkout the config belongs to
   # (core.worktree, the parent of a .git, a linked worktree's gitdir) and the
   # one whose scan reached it (guard_base); include paths against the file
@@ -182,7 +183,7 @@ let
       return 0
     }
     guard_named() { # $1: file|dir, $2: a path a config names, $3…: bases
-      local kind=$1 v=$2 b p
+      local kind=$1 v=$2 b c p
       shift 2
       case "$v" in "~"*|"%("*|"") return 0 ;; esac # the host user's home, git's prefix
       for b in "$@"; do
@@ -190,17 +191,45 @@ let
         [ -n "$p" ] || continue
         case "$kind" in
           file) [ -f "$p" ] || continue ;;
-          # Never a checkout: a hooksPath of "." must not make the
-          # repository read-only.
-          dir) [ "$p" != ${work} ] && [ ! -e "$p/.git" ] || continue ;;
+          # Never a checkout, nor a directory holding one: a hooksPath of
+          # "." or ".." must not make the repository read-only.
+          dir)
+            [ "$p" != ${work} ] && [ ! -e "$p/.git" ] || continue
+            for c in "$@"; do
+              c=$(realpath -m -- "$c")
+              case "$c/" in "$p"/*) continue 2 ;; esac
+            done ;;
         esac
         guard_bind "$p"
       done
       return 0
     }
+    guard_words() { # split $1 into guard_w as sh would: quotes and backslashes, nothing run
+      local s=$1 w="" c q="" have=0 i
+      guard_w=()
+      for ((i = 0; i < ''${#s}; i++)); do
+        c=''${s:i:1}
+        if [ "$q" = "'" ]; then
+          if [ "$c" = "'" ]; then q=""; else w+=$c; fi
+        elif [ "$q" = '"' ]; then
+          if [ "$c" = '"' ]; then q=""
+          elif [ "$c" = '\' ] && [[ "''${s:i+1:1}" == [\"\\\$\`] ]]; then i=$((i + 1)); w+=''${s:i:1}
+          else w+=$c; fi
+        else
+          case "$c" in
+            "'" | '"') q=$c; have=1 ;;
+            '\') i=$((i + 1)); w+=''${s:i:1}; have=1 ;;
+            " " | $'\t' | $'\n') if [ "$have" = 1 ]; then guard_w+=("$w"); w=""; have=0; fi ;;
+            *) w+=$c; have=1 ;;
+          esac
+        fi
+      done
+      if [ "$have" = 1 ]; then guard_w+=("$w"); fi
+      return 0
+    }
     guard_config() { # a git config file [extra bases…]: bind the workspace paths its keys name
       local cfg=$1 g=''${1%/*} seen="$1|$guard_base" wt origin entry key val w
-      local -a bases=() words=()
+      local -a bases=()
       [ -z "''${guard_cfg_seen[$seen]:-}" ] || return 0
       guard_cfg_seen[$seen]=1
       [ -z "$guard_base" ] || bases+=("$guard_base")
@@ -235,9 +264,8 @@ let
               guard_config "$w" "''${bases[@]}"
             fi ;;
           *)
-            read -r -a words <<< "$val" || true
-            for w in "''${words[@]}"; do
-              w=''${w//[\"\']/}
+            guard_words "$val"
+            for w in ''${guard_w[@]+"''${guard_w[@]}"}; do
               case "$w" in */*) guard_named file "$w" "''${bases[@]}"; break ;; esac
             done ;;
         esac
