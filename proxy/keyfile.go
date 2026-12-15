@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 )
 
@@ -26,16 +28,9 @@ type fileCredential struct {
 // is not usable now. Read on every request: the refresher replaces it, and
 // a credential cached here would outlive its file.
 func (ep *Endpoint) fileKey() (string, error) {
-	info, err := os.Stat(ep.KeyFile)
+	raw, err := readKeyFile(ep.KeyFile)
 	if err != nil {
-		return "", fmt.Errorf("no credential file: %w", err)
-	}
-	if info.Size() > keyFileMaxBytes {
-		return "", errors.New("the credential file is larger than a credential")
-	}
-	raw, err := os.ReadFile(ep.KeyFile)
-	if err != nil {
-		return "", fmt.Errorf("unreadable credential file: %w", err)
+		return "", err
 	}
 	var c fileCredential
 	if err := json.Unmarshal(raw, &c); err != nil {
@@ -52,6 +47,34 @@ func (ep *Endpoint) fileKey() (string, error) {
 		return "", fmt.Errorf("the credential expired at %s", exp.Format(time.RFC3339))
 	}
 	return c.Value, nil
+}
+
+// readKeyFile reads a credential file: a regular file (symlinks followed,
+// as a refresher may swap one), at most keyFileMaxBytes. A FIFO would block
+// the request on open and a device would read without end, so the file is
+// opened non-blocking and checked once open — what is read is what was
+// checked — and read through a limit whatever its size claimed.
+func readKeyFile(path string) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, fmt.Errorf("no credential file: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("unreadable credential file: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("the credential file is not a regular file (%s)", info.Mode().Type())
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, keyFileMaxBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("unreadable credential file: %w", err)
+	}
+	if len(raw) > keyFileMaxBytes {
+		return nil, errors.New("the credential file is larger than a credential")
+	}
+	return raw, nil
 }
 
 // initKeyFile checks a KeyFile endpoint at start. The file is not read here:

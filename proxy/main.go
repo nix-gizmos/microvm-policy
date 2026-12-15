@@ -69,7 +69,8 @@ type Endpoint struct {
 	// request, for a credential that expires and is renewed by someone else
 	// (a refresher beside the proxy). Exclusive with KeyEnv.
 	//
-	// ⛔ Missing, unreadable, malformed, empty or past expires_at: the
+	// ⛔ Missing, unreadable, not a regular file (a FIFO, a device), over
+	// 64 KiB, malformed, empty or past expires_at: the
 	// request is refused (503), in both modes. It never falls back to
 	// passthrough, which would send the client's own token, nor to a
 	// credential it held before.

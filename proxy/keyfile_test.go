@@ -5,9 +5,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -81,6 +83,7 @@ func TestKeyFileInjectsAndRereads(t *testing.T) {
 func TestKeyFileRefusesWhenUnusable(t *testing.T) {
 	for name, content := range map[string]string{
 		"missing file":           "",
+		"a FIFO":                 "fifo",
 		"malformed":              "{not json",
 		"empty value":            credentialJSON("", keyFileNow.Add(time.Hour)),
 		"no expires_at":          `{"value":"token-1"}`,
@@ -95,7 +98,13 @@ func TestKeyFileRefusesWhenUnusable(t *testing.T) {
 				}))
 				defer backend.Close()
 				file := filepath.Join(t.TempDir(), "credential.json")
-				if content != "" {
+				switch content {
+				case "":
+				case "fifo":
+					if err := syscall.Mkfifo(file, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				default:
 					mustWrite(t, file, content)
 				}
 				ts, audit := newTestProxy(t, mode, "", []*Endpoint{keyFileEndpoint(t, backend.URL, file)})
@@ -135,5 +144,54 @@ func TestKeyFileInitRejects(t *testing.T) {
 				t.Errorf("init accepted %+v", &ep)
 			}
 		})
+	}
+}
+
+func TestReadKeyFileRefusesNonRegular(t *testing.T) {
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "fifo")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	big := filepath.Join(dir, "big")
+	mustWrite(t, big, strings.Repeat("x", keyFileMaxBytes+1))
+	for name, path := range map[string]string{
+		"a FIFO (would block on open)": fifo,
+		"a directory":                  dir,
+		"a device (reads without end)": "/dev/zero",
+		"larger than a credential":     big,
+	} {
+		t.Run(name, func(t *testing.T) {
+			done := make(chan error, 1)
+			go func() { _, err := readKeyFile(path); done <- err }()
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Error("readKeyFile accepted it")
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("readKeyFile blocked")
+			}
+		})
+	}
+}
+
+func TestReadKeyFileAccepts(t *testing.T) {
+	dir := t.TempDir()
+	// A symlink to a regular file is followed: a refresher may swap one.
+	real := filepath.Join(dir, "real.json")
+	mustWrite(t, real, credentialJSON("token-1", time.Now().Add(time.Hour)))
+	link := filepath.Join(dir, "link.json")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := readKeyFile(link); err != nil || !strings.Contains(string(raw), "token-1") {
+		t.Errorf("readKeyFile(symlink) = %q, %v", raw, err)
+	}
+	// Exactly the cap is still a credential file.
+	edge := filepath.Join(dir, "edge")
+	mustWrite(t, edge, strings.Repeat("x", keyFileMaxBytes))
+	if raw, err := readKeyFile(edge); err != nil || len(raw) != keyFileMaxBytes {
+		t.Errorf("readKeyFile at the cap: %d bytes, %v", len(raw), err)
 	}
 }

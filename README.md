@@ -20,7 +20,8 @@ needs — stays in the consumer.
   client-supplied credentials and injects the key held on the host
   (rule-allowlisted by method and path, see below; no TLS interception) — from an
   environment variable, or from a file a refresher renews (`keyFile`, with an
-  `expires_at`; a missing or expired file refuses the request), upstream-proxy
+  `expires_at`; a missing or expired file, or one that is not a regular file or
+  is over 64 KiB, refuses the request), upstream-proxy
   chaining, and a one-line-per-decision JSONL audit log. Modes: `enforce`
   (deny off-allowlist) and `log` (allow but audit as `would_deny` — the
   "shadow" rung; an endpoint request outside the rules goes upstream without
