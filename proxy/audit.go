@@ -33,9 +33,12 @@ type auditLog struct {
 	// capped is set once the cap is reached; dropped counts the decision
 	// lines refused since. marked is set once the cap line is written:
 	// until then each call tries it again, since egress-report's verdict
-	// reads the cap from the log alone.
+	// reads the cap from the log alone. pending is what of the cap line is
+	// still to be written: a write cut short resumes where it stopped, so
+	// the log never holds a broken line.
 	capped  bool
 	marked  bool
+	pending []byte
 	dropped int64
 	// onDrop, when set, is called (outside the lock) on the first dropped
 	// line and every auditDropNotifyEvery after it.
@@ -75,19 +78,26 @@ func (a *auditLog) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
-// writeCapLine writes the cap line; one that fails stays pending. Called
-// with the lock held.
+// writeCapLine writes the cap line, or what of it a write cut short left;
+// what is not written stays pending. Called with the lock held.
 func (a *auditLog) writeCapLine() {
-	line, _ := json.Marshal(auditCapLine{
-		Time: time.Now().Format(time.RFC3339Nano), Level: "WARN",
-		Msg: "audit_log_capped", MaxBytes: a.max,
-	})
-	line = append(line, '\n')
-	n, err := a.w.Write(line)
+	if a.pending == nil {
+		line, _ := json.Marshal(auditCapLine{
+			Time: time.Now().Format(time.RFC3339Nano), Level: "WARN",
+			Msg: "audit_log_capped", MaxBytes: a.max,
+		})
+		a.pending = append(line, '\n')
+	}
+	n, err := a.w.Write(a.pending)
 	a.size += int64(n)
-	if err == nil && n == len(line) {
+	a.pending = a.pending[n:]
+	if len(a.pending) == 0 {
 		a.marked = true
+		a.pending = nil
 		return
+	}
+	if err == nil {
+		err = io.ErrShortWrite
 	}
 	fmt.Fprintf(os.Stderr, "egress-proxy: could not write the audit log's cap line (%v); trying again with the next decision\n", err)
 }

@@ -112,15 +112,20 @@ func TestAuditLogCapCountsExistingContent(t *testing.T) {
 }
 
 // failingWriter fails its first fail writes, then keeps what it is given.
+// With part set, a failing write keeps that many bytes first, as a write
+// cut short by a full disk does.
 type failingWriter struct {
 	fail int
+	part int
 	buf  strings.Builder
 }
 
 func (w *failingWriter) Write(b []byte) (int, error) {
 	if w.fail > 0 {
 		w.fail--
-		return 0, os.ErrPermission
+		n := min(w.part, len(b))
+		w.buf.Write(b[:n])
+		return n, os.ErrPermission
 	}
 	return w.buf.Write(b) //nolint:wrapcheck // test double
 }
@@ -137,6 +142,25 @@ func TestAuditLogCapLineRetried(t *testing.T) {
 	}
 	if got := strings.Count(w.buf.String(), "audit_log_capped"); got != 1 || !a.marked || a.dropped != 4 {
 		t.Errorf("log %q (cap lines %d), marked %v, dropped %d; want one cap line, marked, 4 dropped", w.buf.String(), got, a.marked, a.dropped)
+	}
+}
+
+func TestAuditLogCapLineResumed(t *testing.T) {
+	// The cap line's first two writes stop after 10 bytes: the next ones
+	// carry on from there, and the log ends with one whole JSON line.
+	w := &failingWriter{fail: 2, part: 10}
+	a := &auditLog{w: w, max: 10}
+	for range 3 {
+		if _, err := a.Write([]byte("a decision line, over the cap\n")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var line auditCapLine
+	if err := json.Unmarshal([]byte(w.buf.String()), &line); err != nil || line.Msg != "audit_log_capped" || !a.marked {
+		t.Errorf("log %q (%v), marked %v; want one whole cap line", w.buf.String(), err, a.marked)
+	}
+	if a.size != int64(w.buf.Len()) {
+		t.Errorf("size %d, want %d", a.size, w.buf.Len())
 	}
 }
 
