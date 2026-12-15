@@ -60,8 +60,19 @@ needs — stays in the consumer.
 ```
 
 Set `microvmPolicy.stateFile` / `workspaceDir` / `agentHome` / `agentUser` if
-your layout differs from the defaults (`/home/agent/.microvm-env`, `/work`,
-`/home/agent`, `agent`).
+your layout differs from the defaults (`/run/microvm-policy/state.env`,
+`/work`, `/home/agent`, `agent`).
+
+Whoever can write the state file sets the session's policy — whether the seal
+self-test runs (`EGRESS_POLICY`), whether the workspace guard does
+(`WORKSPACE_GUARD`) — so the workload must not be able to. The default lies
+outside every share: deliver it with a read-only share mounted at
+`/run/microvm-policy` (`stateAfter` defaults to that mount) or from instance
+data (below). A `stateFile` under `agentHome` or `workspaceDir` fails the
+evaluation; the comparison is on normalised paths (`//`, `.`, `..` and a
+trailing `/` do not get past it). The default used to be
+`/home/agent/.microvm-env`, in the guest-writable home: a consumer that kept
+it must now deliver the file elsewhere.
 
 ### Without QEMU's user-mode netdev (KubeVirt and other platforms)
 
