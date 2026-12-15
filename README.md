@@ -148,6 +148,23 @@ For a complete consumer, see
 `common.txt`, and its launcher seals the VM's netdev and runs `egress-proxy`
 and `egress-report` on the host.
 
+### Who may connect: `listen`
+
+The proxy does not authenticate its clients: whoever reaches its listener can
+spend the session's credentials and budget. `listen` decides who that is.
+
+- A TCP address (`"127.0.0.1:0"`, the default; the bound address is printed
+  and written to `portFile`) accepts every local client — on a host with
+  several users, any of them. A TCP listener assumes a single-user host.
+- `"unix:<absolute path>"` listens on a Unix socket instead, created mode
+  `0600` (only the proxy's own user can connect) and removed when the proxy
+  exits on `SIGTERM`, `SIGINT` or `SIGHUP`. Put it in a directory only that
+  user can enter. A stale socket left by a proxy that is gone (nothing
+  answers on it) is replaced; a live one, or a path that is not a socket, is
+  refused. On a shared host this is the way. The startup line and `portFile`
+  then say `unix:<path>`; a QEMU guest reaches the socket through a
+  `guestfwd` that runs `socat - UNIX-CONNECT:<path>`.
+
 ### The host's own addresses: `host_local`
 
 The proxy runs on the host, so whatever it connects to, it connects to from

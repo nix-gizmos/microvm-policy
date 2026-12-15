@@ -6,11 +6,12 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -18,7 +19,10 @@ import (
 // Nix at launch (or written by hand for standalone use). Credentials are
 // named by environment variable and never written into the file.
 type Config struct {
-	// Listen is the TCP address to serve on, e.g. "127.0.0.1:18080".
+	// Listen is the TCP address to serve on, e.g. "127.0.0.1:18080", or
+	// "unix:<absolute path>" for a Unix socket (mode 0600, removed on exit;
+	// listen.go). TCP accepts every local client, so it assumes a
+	// single-user host.
 	Listen string `json:"listen"`
 	// Mode is "enforce" (deny off-allowlist traffic) or "log" (allow it,
 	// audit it as would_deny — the shadow rung of the policy ladder).
@@ -142,24 +146,44 @@ func main() {
 		fmt.Fprintln(os.Stderr, "egress-proxy:", err)
 		os.Exit(1)
 	}
-	ln, err := net.Listen("tcp", cfg.Listen)
+	// Before the listener: a signal from now on closes it, which removes a
+	// Unix socket.
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+	ln, err := listen(cfg.Listen)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "egress-proxy:", err)
 		os.Exit(1)
 	}
 	// The launcher parses this line to learn the bound port, so keep it
-	// stable: "egress-proxy listening on <addr> (mode=<mode>)".
-	fmt.Printf("egress-proxy listening on %s (mode=%s)\n", ln.Addr(), cfg.Mode)
+	// stable: "egress-proxy listening on <addr> (mode=<mode>)", <addr> being
+	// host:port, or unix:<path> for a socket.
+	fmt.Printf("egress-proxy listening on %s (mode=%s)\n", listenAddr(ln), cfg.Mode)
 	if cfg.PortFile != "" {
-		if err := os.WriteFile(cfg.PortFile, []byte(ln.Addr().String()+"\n"), 0o600); err != nil {
+		if err := os.WriteFile(cfg.PortFile, []byte(listenAddr(ln)+"\n"), 0o600); err != nil {
+			_ = ln.Close()
 			fmt.Fprintln(os.Stderr, "egress-proxy:", err)
 			os.Exit(1)
 		}
 	}
 	srv := &http.Server{Handler: p, ReadHeaderTimeout: 30 * time.Second}
-	if err := srv.Serve(ln); err != nil {
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(ln) }()
+	select {
+	case err := <-served:
+		_ = ln.Close()
 		fmt.Fprintln(os.Stderr, "egress-proxy:", err)
 		os.Exit(1)
+	case s := <-stop:
+		// Close the listener (a Unix socket is removed with it), then die of
+		// the signal as before, so whoever waits on the proxy sees the same
+		// exit status.
+		_ = ln.Close()
+		sig, _ := s.(syscall.Signal)
+		signal.Reset(s)
+		_ = syscall.Kill(os.Getpid(), sig)
+		time.Sleep(time.Second)
+		os.Exit(128 + int(sig))
 	}
 }
 
