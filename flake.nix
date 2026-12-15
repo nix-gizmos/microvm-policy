@@ -164,6 +164,12 @@
           # The probe on its own: what it refuses, what it cannot probe (it
           # fails closed), refused and answering targets.
           host-loopback-probe-cli = import ./tests/host-loopback-probe-cli.nix { inherit pkgs lib; };
+          # Where the state file may lie: the default, and the assertion that
+          # keeps it out of the shares the workload can write.
+          state-file = import ./tests/state-file.nix {
+            inherit pkgs lib;
+            modules = [ self.nixosModules.default ];
+          };
           # The guest units a login waits for, read off the evaluated config.
           login-ordering = import ./tests/login-ordering.nix {
             inherit pkgs lib;

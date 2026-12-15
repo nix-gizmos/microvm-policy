@@ -189,7 +189,11 @@ func (p *Proxy) saveUsage() error {
 		ep.meter.mu.Unlock()
 		entries = append(entries, e)
 	}
-	raw, err := json.Marshal(map[string]any{"endpoints": entries})
+	doc := map[string]any{"endpoints": entries}
+	if p.auditLog != nil && p.auditLog.max > 0 {
+		doc["audit"] = p.auditLog.state()
+	}
+	raw, err := json.Marshal(doc)
 	if err != nil {
 		return fmt.Errorf("encode: %w", err)
 	}

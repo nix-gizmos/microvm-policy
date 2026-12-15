@@ -11,8 +11,10 @@
 #
 #   - read-only binds at boot (`paths`, at the workspace root and, with
 #     `repoDepth`, in every repository found below it). They cover what exists
-#     at boot, including a repository's .git/config, and pin existing .git
-#     directories in place. They cannot cover what does not exist yet.
+#     at boot, including a repository's .git/config and the workspace paths
+#     its keys make the host run (hooksPath, filters, textconv, includes;
+#     see guard_config), and pin existing .git directories in place. They
+#     cannot cover what does not exist yet.
 #   - an AppArmor profile (`apparmor.*`) for the units the guest workload
 #     runs under: writes to the `denyPatterns` names are refused anywhere under
 #     the workspace, at every syscall, so a repository cloned or created after
@@ -47,6 +49,7 @@ let
   mountUnit = p: (lib.replaceStrings [ "/" ] [ "-" ] (lib.removePrefix "/" p)) + ".mount";
 
   gcfg = cfg.workspaceGuard;
+  gitBin = "${pkgs.gitMinimal}/bin/git";
   aa = gcfg.apparmor;
 
   # --- the AppArmor layer (workspaceGuard.apparmor) -------------------------
@@ -105,6 +108,7 @@ let
     # $guarded survives the loop.
     while IFS= read -r -d "" git; do
       root=''${git%/.git}
+      guard_base=$root
       for rel in ${lib.escapeShellArgs gcfg.paths}; do
         if [ -e "$root/$rel" ]; then guard_bind "$root/$rel"; fi
       done
@@ -140,19 +144,134 @@ let
   # repository's own (commondir), whose config and hooks it runs too, as
   # long as they are in the workspace. guard_bind binds each path once, so a
   # git dir reached both ways is fine.
+  #
+  # And what a guarded git config names (guard_config): a config bound
+  # read-only can still point the host at workspace files the guest edits —
+  # core.hooksPath = ci/hooks, filter.<x>.clean|smudge|process =
+  # ./scripts/clean, diff.<x>.textconv = tools/conv — or include another
+  # config file (include.path, includeIf.<cond>.path) that does. So each
+  # config bound here is read, includes followed, and what those keys name
+  # inside the workspace is bound too: the hooks directory, a command's
+  # executable (the first word with a "/" in it, split as sh would, quotes
+  # and backslashes honoured: `./scripts/clean --flag`, `sh tools/smudge`,
+  # `"./tools/my conv"`; a bare `git-lfs` is looked up on PATH), an included
+  # file. Relative paths resolve against the checkout the config belongs to
+  # (core.worktree, the parent of a .git, a linked worktree's gitdir) and the
+  # one whose scan reached it (guard_base); include paths against the file
+  # that names them.
   guardModulesFn = ''
-    declare -A guard_seen=()
-    guard_bind() { # an existing path, once
-      [ -z "''${guard_seen[$1]:-}" ] || return 0
-      guard_seen[$1]=1
-      # A bind of a path over itself plus a read-only remount of that
-      # bind: the write fails with EROFS inside the guest while the host
-      # view stays untouched. The agent user cannot undo it — the mounts
-      # belong to the init namespace, which locks them against detach
-      # from any user namespace the agent can create.
-      mount --bind "$1" "$1"
-      mount -o remount,bind,ro "$1"
-      guarded="$guarded ''${1#${work}/}"
+    declare -A guard_seen=() guard_cfg_seen=()
+    guard_base=""
+    guard_bind() { # an existing path, once; a git config's named paths too
+      if [ -z "''${guard_seen[$1]:-}" ]; then
+        guard_seen[$1]=1
+        # A bind of a path over itself plus a read-only remount of that
+        # bind: the write fails with EROFS inside the guest while the host
+        # view stays untouched. The agent user cannot undo it — the mounts
+        # belong to the init namespace, which locks them against detach
+        # from any user namespace the agent can create.
+        mount --bind "$1" "$1"
+        mount -o remount,bind,ro "$1"
+        guarded="$guarded ''${1#${work}/}"
+      fi
+      # A git dir's config (and a linked worktree's config.worktree): a
+      # config, not a file that merely has the name.
+      case "$1" in
+        */config|*/config.worktree)
+          if [ -f "$1" ] && [ -f "''${1%/*}/HEAD" ]; then guard_config "$1"; fi ;;
+      esac
+      return 0
+    }
+    guard_named() { # $1: file|dir, $2: a path a config names, $3…: bases
+      local kind=$1 v=$2 b c p
+      shift 2
+      case "$v" in "~"*|"%("*|"") return 0 ;; esac # the host user's home, git's prefix
+      for b in "$@"; do
+        p=$(in_work "$b" "$v")
+        [ -n "$p" ] || continue
+        case "$kind" in
+          file) [ -f "$p" ] || continue ;;
+          # Never a checkout, nor a directory holding one: a hooksPath of
+          # "." or ".." must not make the repository read-only.
+          dir)
+            [ "$p" != ${work} ] && [ ! -e "$p/.git" ] || continue
+            for c in "$@"; do
+              c=$(realpath -m -- "$c")
+              case "$c/" in "$p"/*) continue 2 ;; esac
+            done ;;
+        esac
+        guard_bind "$p"
+      done
+      return 0
+    }
+    guard_words() { # split $1 into guard_w as sh would: quotes and backslashes, nothing run
+      local s=$1 w="" c q="" have=0 i
+      guard_w=()
+      for ((i = 0; i < ''${#s}; i++)); do
+        c=''${s:i:1}
+        if [ "$q" = "'" ]; then
+          if [ "$c" = "'" ]; then q=""; else w+=$c; fi
+        elif [ "$q" = '"' ]; then
+          if [ "$c" = '"' ]; then q=""
+          elif [ "$c" = '\' ] && [[ "''${s:i+1:1}" == [\"\\\$\`] ]]; then i=$((i + 1)); w+=''${s:i:1}
+          else w+=$c; fi
+        else
+          case "$c" in
+            "'" | '"') q=$c; have=1 ;;
+            '\') i=$((i + 1)); w+=''${s:i:1}; have=1 ;;
+            " " | $'\t' | $'\n') if [ "$have" = 1 ]; then guard_w+=("$w"); w=""; have=0; fi ;;
+            *) w+=$c; have=1 ;;
+          esac
+        fi
+      done
+      if [ "$have" = 1 ]; then guard_w+=("$w"); fi
+      return 0
+    }
+    guard_config() { # a git config file [extra bases…]: bind the workspace paths its keys name
+      local cfg=$1 g=''${1%/*} seen="$1|$guard_base" wt origin entry key val w
+      local -a bases=()
+      [ -z "''${guard_cfg_seen[$seen]:-}" ] || return 0
+      guard_cfg_seen[$seen]=1
+      [ -z "$guard_base" ] || bases+=("$guard_base")
+      wt=$(${gitBin} config --file "$g/config" --get core.worktree 2>/dev/null) || wt=""
+      if [ -n "$wt" ]; then
+        case "$wt" in /*) ;; *) wt="$g/$wt" ;; esac
+        bases+=("$wt")
+      elif [ "''${g##*/}" = .git ]; then
+        bases+=("''${g%/.git}")
+      elif [ -f "$g/gitdir" ]; then # a linked worktree's admin dir
+        wt=$(< "$g/gitdir")
+        case "$wt" in /*) ;; *) wt="$g/$wt" ;; esac
+        bases+=("''${wt%/.git}")
+      fi
+      bases+=("''${@:2}")
+      [ "''${#bases[@]}" -gt 0 ] || bases=(/)
+      # NUL-separated: "file:<origin>" then "<key>\n<value>", so a value
+      # with spaces or newlines stays one value.
+      while IFS= read -r -d "" origin && IFS= read -r -d "" entry; do
+        origin=''${origin#file:}
+        key=''${entry%%$'\n'*}
+        [ "$key" != "$entry" ] || continue # a key without a value
+        val=''${entry#*$'\n'}
+        case "$key" in
+          core.hookspath) guard_named dir "$val" "''${bases[@]}" ;;
+          include.path|includeif.*.path)
+            # Bound, and read on its own: --file cannot evaluate an
+            # includeIf condition, so --includes does not follow those.
+            w=$(in_work "''${origin%/*}" "$val")
+            if [ -n "$w" ] && [ -f "$w" ]; then
+              guard_bind "$w"
+              guard_config "$w" "''${bases[@]}"
+            fi ;;
+          *)
+            guard_words "$val"
+            for w in ''${guard_w[@]+"''${guard_w[@]}"}; do
+              case "$w" in */*) guard_named file "$w" "''${bases[@]}"; break ;; esac
+            done ;;
+        esac
+      done < <(${gitBin} config --file "$cfg" --includes --null --show-origin --get-regexp \
+          '^(core\.hookspath|filter\..*\.(clean|smudge|process)|diff\..*\.textconv|include\.path|includeif\..*\.path)$' 2>/dev/null)
+      return 0
     }
     guard_gitdir() { # a git dir found through a .git file: its .git/ paths
       local rel
@@ -304,7 +423,10 @@ in
         `paths` has .git/config.worktree). A checkout whose .git is a file
         (a linked worktree or a submodule, the workspace root included) has
         the git dir it names guarded, and a linked worktree its
-        repository's, when those are in the workspace.
+        repository's, when those are in the workspace. Every git config
+        bound is read, and the existing workspace paths its core.hooksPath,
+        filter.<x>.clean/smudge/process, diff.<x>.textconv and
+        include.path/includeIf.<cond>.path name are bound too.
       '';
     };
     apparmor = {
@@ -428,6 +550,7 @@ in
 
         guarded=""
         ${guardModulesFn}
+        guard_base=${work}
         for rel in ${lib.escapeShellArgs cfg.workspaceGuard.paths}; do
           if [ -e "${work}/$rel" ]; then guard_bind "${work}/$rel"; fi
         done

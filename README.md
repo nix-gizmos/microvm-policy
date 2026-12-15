@@ -20,7 +20,8 @@ needs — stays in the consumer.
   client-supplied credentials and injects the key held on the host
   (rule-allowlisted by method and path, see below; no TLS interception) — from an
   environment variable, or from a file a refresher renews (`keyFile`, with an
-  `expires_at`; a missing or expired file refuses the request), upstream-proxy
+  `expires_at`; a missing or expired file, or one that is not a regular file or
+  is over 64 KiB, refuses the request), upstream-proxy
   chaining, and a one-line-per-decision JSONL audit log. Modes: `enforce`
   (deny off-allowlist) and `log` (allow but audit as `would_deny` — the
   "shadow" rung; an endpoint request outside the rules goes upstream without
@@ -60,8 +61,21 @@ needs — stays in the consumer.
 ```
 
 Set `microvmPolicy.stateFile` / `workspaceDir` / `agentHome` / `agentUser` if
-your layout differs from the defaults (`/home/agent/.microvm-env`, `/work`,
-`/home/agent`, `agent`).
+your layout differs from the defaults (`/run/microvm-policy-state/state.env`,
+`/work`, `/home/agent`, `agent`).
+
+Whoever can write the state file sets the session's policy — whether the seal
+self-test runs (`EGRESS_POLICY`), whether the workspace guard does
+(`WORKSPACE_GUARD`) — so the workload must not be able to. The default lies
+outside every share: deliver it with a read-only share mounted at
+`/run/microvm-policy-state` (`stateAfter` defaults to that mount) or from instance
+data (below). That directory is the state file's alone: the egress module
+writes its proxy env file (`proxyEnv.file`, `/run/microvm-policy/proxy.env`)
+at boot, so it may not lie there. A `stateFile` under `agentHome` or `workspaceDir` fails the
+evaluation; the comparison is on normalised paths (`//`, `.`, `..` and a
+trailing `/` do not get past it). The default used to be
+`/home/agent/.microvm-env`, in the guest-writable home: a consumer that kept
+it must now deliver the file elsewhere.
 
 ### Without QEMU's user-mode netdev (KubeVirt and other platforms)
 
@@ -104,8 +118,33 @@ repositories, submodules (their git dirs under `.git/modules`, and under
 `.git/worktrees/<wt>/modules` for a linked worktree; their hooks also when
 initialised after boot), per-worktree config,
 a submodule named `objects`, a workspace root that is itself a linked worktree,
-names with spaces and glob characters, guarded and opted out, and the two documented
-limits.
+names with spaces and glob characters, what an existing config names (below),
+guarded and opted out, and the documented limits.
+
+A read-only `.git/config` can still point the host at workspace files the
+guest edits. So at boot the guard reads every git config it binds (a
+repository's, a submodule's, a linked worktree's `config.worktree`) and binds
+what these keys name inside the workspace too:
+
+- `core.hooksPath` — the hooks directory (never a checkout itself: a
+  `hooksPath` of `.` is left alone);
+- `filter.<x>.clean`, `.smudge`, `.process` and `diff.<x>.textconv` — the
+  command's executable: the first word with a `/` in it (`./scripts/clean
+  --flag`, `sh tools/smudge`, `/abs/conv`; a bare `git-lfs` is looked up on
+  `PATH` and not the workspace's);
+- `include.path` and `includeIf.<cond>.path` — the included file, whatever the
+  condition, and what it names in turn.
+
+Relative paths are resolved against the checkout the config belongs to
+(`core.worktree`, the parent of `.git`, a linked worktree's `gitdir`) and the
+one whose scan reached it; include paths against the file that names them.
+The limits: a named path that does not exist at boot has nothing to bind,
+so the guest can create it (and the host then runs it); a path reached through
+a symlink is bound at its target, and the link itself can be re-pointed if its
+directory is writable; only the first word with a `/` of a command is
+guarded, not the scripts that one runs in turn; and the host's own git config
+(`~/.gitconfig`, `/etc/gitconfig`) is the host's affair. The AppArmor layer
+does not add rules for these paths: they are binds, at boot.
 
 The state file's keys are the same either way. The boot-time seal self-test needs
 two controls: the proxy must answer (positive), and every seal probe — an
@@ -132,10 +171,62 @@ The check is also `packages.host-loopback-probe`, on its own;
 `tests/host-loopback-probe.nix` runs it.
 
 For a complete consumer, see
-[claude-microvm](https://github.com/nix-gizmos/agent-vm): its
+[agent-vm](https://github.com/nix-gizmos/agent-vm): its
 `flake.nix` imports the modules, builds the per-agent allowlists on top of
 `common.txt`, and its launcher seals the VM's netdev and runs `egress-proxy`
 and `egress-report` on the host.
+
+### Who may connect: `listen`
+
+The proxy does not authenticate its clients: whoever reaches its listener can
+spend the session's credentials and budget. `listen` decides who that is.
+
+- A TCP address (`"127.0.0.1:0"`, the default; the bound address is printed
+  and written to `portFile`) accepts every local client — on a host with
+  several users, any of them. A TCP listener assumes a single-user host.
+- `"unix:<absolute path>"` listens on a Unix socket instead, created mode
+  `0600` (only the proxy's own user can connect) and removed when the proxy
+  exits on `SIGTERM`, `SIGINT` or `SIGHUP`. Put it in a directory only that
+  user can enter. A stale socket left by a proxy that is gone (nothing
+  answers on it) is replaced; a live one, or a path that is not a socket, is
+  refused. On a shared host this is the way. The startup line and `portFile`
+  then say `unix:<path>`; a QEMU guest reaches the socket through a
+  `guestfwd` that runs `socat - UNIX-CONNECT:<path>`.
+
+### Chaining through the host's proxy: `HTTPS_PROXY`
+
+With `HTTPS_PROXY` (or `https_proxy`) in the proxy's environment, `CONNECT`
+tunnels and the endpoints' upstreams go through that proxy; plain-HTTP
+forwarding goes through `HTTP_PROXY`, and `NO_PROXY` exempts hosts, as in
+any Go program. Credentials in the proxy URL
+(`http://user:pass@proxy.corp:3128`, percent-encoded) are sent as
+`Proxy-Authorization: Basic` on every leg, the tunnel's `CONNECT` included,
+and an `https://` proxy is spoken to over TLS, its certificate checked
+against the system roots. Only `http://` and `https://` proxies can carry a
+`CONNECT` tunnel: a `socks5://` or `socks5h://` `HTTPS_PROXY` is refused at
+startup, with an error naming the variable. A client's own
+`Proxy-Authorization` (meant for this proxy) is never passed on.
+
+### The audit log's size: `auditLogMaxBytes`
+
+A guest that makes refused requests forever would grow the audit log
+(`auditLog`, mode `0600`: an existing file is reset to it when the proxy opens
+it) on the host's disk without limit. It is capped at
+`auditLogMaxBytes` (default 64 MiB, counting what the file held when the
+proxy opened it; it must be positive). Past the cap the proxy stops writing
+decision lines and writes one line saying so,
+
+```json
+{"time":"…","level":"WARN","msg":"audit_log_capped","maxBytes":67108864}
+```
+
+then counts what it drops: the usage file (`usageFile`) gains an `audit`
+object, `{"maxBytes": …, "capped": true, "dropped": N}`, refreshed on the
+first dropped line, every 1000 after it and at exit, and on exit the proxy
+says on stderr how many lines it did not write. Budgets and the usage counts
+are unaffected: they never came from the log. Logging to stderr (no
+`auditLog`) is not capped. `egress-report verdict` calls a capped log
+NOT CLEAN.
 
 ### The host's own addresses: `host_local`
 
@@ -231,8 +322,9 @@ nothing to withhold, and the client's own token passes as on a granted path.
 The key held on the host (`keyEnv` or `keyFile`) replaces whatever
 credential the client sent: `Authorization`, `X-Api-Key`, `Cookie` and
 `Proxy-Authorization` are stripped before it is added. `header` names where
-it goes. Any header but `authorization` carries the key as it is
-(`x-api-key`, `x-goog-api-key`, …). For `authorization`, `authScheme` picks
+it goes: a lowercase field name of RFC 7230 token characters (`a-z`, `0-9`,
+``!#$%&'*+-.^_`|~``), or the config is refused. Any header but `authorization`
+carries the key as it is (`x-api-key`, `x-goog-api-key`, …). For `authorization`, `authScheme` picks
 the form:
 
 | `authScheme` | Sent | For |
@@ -265,10 +357,9 @@ host to the allowlist: the endpoint is then bypassable.
 
 **Absent means `open`.** The proxy keeps configs written before the field
 existed as they were, and leaves the default to whoever generates the config.
-agent-vm sets `closed` for the endpoints a user defines, and `open` for the
-built-in model endpoints: Claude Code also calls `api.anthropic.com` through
-the tunnel (feature flags, telemetry, mcp-proxy), so closing it breaks Claude
-until those calls go through the endpoint (microvm-policy#14).
+agent-vm sets `closed` for the endpoints a user defines and, since
+microvm-policy#14, for Claude's built-in endpoint (`api.anthropic.com`); it
+leaves Gemini's and Codex's built-in endpoints `open`.
 
 ### Session budget for a model-API endpoint
 
@@ -368,7 +459,9 @@ endpoint (`kind: api`, `decision: allow`). An allowed tunnel counts against
 it as much as a denied one — the point is that nothing else was reached —
 and so do a denied API path, a shadow-mode `would_deny`, and a request
 refused past its budget (`over_budget`): the run did not finish within what it
-was given. So does a refused host-local destination (`host_local`).
+was given. So does a refused host-local destination (`host_local`). So does
+a log that reached its size cap (`audit_log_capped`): what came after it is
+missing, and the report says so.
 
 | Exit | Meaning | Output |
 |------|---------|--------|

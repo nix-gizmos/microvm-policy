@@ -1,16 +1,20 @@
 package main
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -18,7 +22,10 @@ import (
 // Nix at launch (or written by hand for standalone use). Credentials are
 // named by environment variable and never written into the file.
 type Config struct {
-	// Listen is the TCP address to serve on, e.g. "127.0.0.1:18080".
+	// Listen is the TCP address to serve on, e.g. "127.0.0.1:18080", or
+	// "unix:<absolute path>" for a Unix socket (mode 0600, removed on exit;
+	// listen.go). TCP accepts every local client, so it assumes a
+	// single-user host.
 	Listen string `json:"listen"`
 	// Mode is "enforce" (deny off-allowlist traffic) or "log" (allow it,
 	// audit it as would_deny — the shadow rung of the policy ladder).
@@ -28,6 +35,10 @@ type Config struct {
 	AllowlistFile string `json:"allowlistFile"`
 	// AuditLog is the JSONL decision log path; empty logs to stderr.
 	AuditLog string `json:"auditLog"`
+	// AuditLogMaxBytes caps the AuditLog file (default 64 MiB, counting what
+	// it held before): past it, decision lines are counted, not written, after
+	// one line saying the cap was reached (audit.go). Must be positive.
+	AuditLogMaxBytes *int64 `json:"auditLogMaxBytes"`
 	// PortFile, when set, receives the bound listen address once the proxy
 	// is serving — the launcher binds us to port 0 and reads this instead of
 	// parsing logs.
@@ -58,7 +69,8 @@ type Endpoint struct {
 	// request, for a credential that expires and is renewed by someone else
 	// (a refresher beside the proxy). Exclusive with KeyEnv.
 	//
-	// ⛔ Missing, unreadable, malformed, empty or past expires_at: the
+	// ⛔ Missing, unreadable, not a regular file (a FIFO, a device), over
+	// 64 KiB, malformed, empty or past expires_at: the
 	// request is refused (503), in both modes. It never falls back to
 	// passthrough, which would send the client's own token, nor to a
 	// credential it held before.
@@ -109,10 +121,9 @@ type Endpoint struct {
 	// for user-defined endpoints in microvm-policy#23, on purpose: the
 	// default is the consumer's to choose, per endpoint, and configs written
 	// before the field existed keep their meaning. agent-vm, which generates
-	// this config, sets "closed" for the endpoints a user defines and "open"
-	// for the built-in model endpoints, whose hosts Claude Code also calls
-	// through the tunnel (feature flags, telemetry, mcp-proxy; see
-	// microvm-policy#14).
+	// this config, sets "closed" for the endpoints a user defines and for
+	// Claude's built-in one (api.anthropic.com, since microvm-policy#14), and
+	// "open" for Gemini's and Codex's built-in endpoints.
 	Tunnel string `json:"tunnel"`
 
 	upstreamURL *url.URL
@@ -142,30 +153,53 @@ func main() {
 		fmt.Fprintln(os.Stderr, "egress-proxy:", err)
 		os.Exit(1)
 	}
-	ln, err := net.Listen("tcp", cfg.Listen)
+	// Before the listener: a signal from now on closes it, which removes a
+	// Unix socket.
+	stop := notifyStop()
+	ln, err := listen(cfg.Listen)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "egress-proxy:", err)
 		os.Exit(1)
 	}
 	// The launcher parses this line to learn the bound port, so keep it
-	// stable: "egress-proxy listening on <addr> (mode=<mode>)".
-	fmt.Printf("egress-proxy listening on %s (mode=%s)\n", ln.Addr(), cfg.Mode)
+	// stable: "egress-proxy listening on <addr> (mode=<mode>)", <addr> being
+	// host:port, or unix:<path> for a socket.
+	fmt.Printf("egress-proxy listening on %s (mode=%s)\n", listenAddr(ln), cfg.Mode)
 	if cfg.PortFile != "" {
-		if err := os.WriteFile(cfg.PortFile, []byte(ln.Addr().String()+"\n"), 0o600); err != nil {
+		if err := os.WriteFile(cfg.PortFile, []byte(listenAddr(ln)+"\n"), 0o600); err != nil {
+			_ = ln.Close()
 			fmt.Fprintln(os.Stderr, "egress-proxy:", err)
 			os.Exit(1)
 		}
 	}
 	srv := &http.Server{Handler: p, ReadHeaderTimeout: 30 * time.Second}
-	if err := srv.Serve(ln); err != nil {
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(ln) }()
+	select {
+	case err := <-served:
+		_ = ln.Close()
 		fmt.Fprintln(os.Stderr, "egress-proxy:", err)
 		os.Exit(1)
+	case s := <-stop:
+		// Close the listener (a Unix socket is removed with it), then die of
+		// the signal as before, so whoever waits on the proxy sees the same
+		// exit status.
+		_ = ln.Close()
+		p.exitReport()
+		sig, _ := s.(syscall.Signal)
+		signal.Reset(s)
+		_ = syscall.Kill(os.Getpid(), sig)
+		time.Sleep(time.Second)
+		os.Exit(128 + int(sig))
 	}
 }
 
 func load(path string) (*Proxy, *Config, error) {
 	cfg, err := readConfig(path)
 	if err != nil {
+		return nil, nil, err
+	}
+	if err := checkProxyEnv(os.Getenv); err != nil {
 		return nil, nil, err
 	}
 	allow, err := loadAllowlist(cfg.AllowlistFile)
@@ -182,7 +216,7 @@ func load(path string) (*Proxy, *Config, error) {
 		endpoints = append(endpoints, ep)
 	}
 
-	auditW, err := openAuditLog(cfg.AuditLog)
+	auditW, err := openAuditLog(cfg.AuditLog, *cfg.AuditLogMaxBytes)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -194,7 +228,10 @@ func load(path string) (*Proxy, *Config, error) {
 		audit:         slog.New(slog.NewJSONHandler(auditW, nil)),
 		upstreamProxy: http.ProxyFromEnvironment,
 		usageFile:     cfg.UsageFile,
+		auditLog:      auditW,
 	}
+	// Past the cap the usage file keeps the count of dropped lines current.
+	auditW.onDrop = p.writeUsage
 	// Endpoint upstreams and plain-HTTP forwarding chain like the tunnel leg
 	// and refuse the host's own addresses like it.
 	p.transport = p.newTransport()
@@ -213,16 +250,27 @@ func readConfig(path string) (*Config, error) {
 		return nil, fmt.Errorf("config: %w", err)
 	}
 	var cfg Config
-	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields() // a typoed field must not silently no-op
 	if err := dec.Decode(&cfg); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	// One JSON value and nothing after it: a second object (two configs
+	// concatenated, a merge gone wrong) would otherwise be ignored.
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("%s: data after the config's JSON object", path)
 	}
 	if cfg.Mode != "enforce" && cfg.Mode != "log" {
 		return nil, fmt.Errorf("%s: mode must be \"enforce\" or \"log\", got %q", path, cfg.Mode)
 	}
 	if cfg.Listen == "" {
 		cfg.Listen = "127.0.0.1:0"
+	}
+	if cfg.AuditLogMaxBytes == nil {
+		n := int64(defaultAuditLogMaxBytes)
+		cfg.AuditLogMaxBytes = &n
+	} else if *cfg.AuditLogMaxBytes <= 0 {
+		return nil, fmt.Errorf("%s: auditLogMaxBytes must be positive, got %d", path, *cfg.AuditLogMaxBytes)
 	}
 	return &cfg, nil
 }
@@ -238,18 +286,6 @@ func loadAllowlist(path string) (*Allowlist, error) {
 		return nil, fmt.Errorf("allowlist %s: %w", path, err)
 	}
 	return allow, nil
-}
-
-// openAuditLog returns stderr when no path is configured.
-func openAuditLog(path string) (*os.File, error) {
-	if path == "" {
-		return os.Stderr, nil
-	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("audit log: %w", err)
-	}
-	return f, nil
 }
 
 func (ep *Endpoint) init() error {
@@ -292,8 +328,21 @@ func parseOrigin(s string) (*url.URL, bool) {
 	return u, true
 }
 
+// isLowerHeaderName holds for an RFC 7230 token (a field name) without
+// upper-case letters: one or more of a-z, 0-9 and !#$%&'*+-.^_`|~. Anything
+// else — a space, a colon, a control character, a non-ASCII byte — would
+// make the injected header malformed or another header altogether.
 func isLowerHeaderName(h string) bool {
-	return h != "" && !strings.ContainsAny(h, " :") && h == strings.ToLower(h)
+	if h == "" {
+		return false
+	}
+	for i := range len(h) {
+		c := h[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && !strings.ContainsRune("!#$%&'*+-.^_`|~", rune(c)) {
+			return false
+		}
+	}
+	return true
 }
 
 // Authorization schemes an endpoint can send its key in.

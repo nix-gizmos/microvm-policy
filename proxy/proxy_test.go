@@ -476,7 +476,7 @@ func TestLoadFiles(t *testing.T) {
 
 	t.Run("audit log goes to the configured file", func(t *testing.T) {
 		auditLog := filepath.Join(dir, "audit.jsonl")
-		mustWrite(t, config, fmt.Sprintf(`{"mode":"enforce","allowlistFile":%q,"auditLog":%q}`, allowlist, auditLog))
+		mustWrite(t, config, fmt.Sprintf(`{"mode":"enforce","allowlistFile":%q,"auditLog":%q}`+"\n\n", allowlist, auditLog))
 		p, cfg, err := load(config)
 		if err != nil {
 			t.Fatal(err)
@@ -497,6 +497,9 @@ func TestLoadFiles(t *testing.T) {
 	failures := map[string]string{
 		"missing config":    "",
 		"unknown field":     fmt.Sprintf(`{"mode":"enforce","allowlistFile":%q,"typo":1}`, allowlist),
+		"trailing object":   fmt.Sprintf(`{"mode":"enforce","allowlistFile":%q} {"mode":"log"}`, allowlist),
+		"trailing garbage":  fmt.Sprintf(`{"mode":"enforce","allowlistFile":%q}\n]`, allowlist),
+		"trailing value":    fmt.Sprintf(`{"mode":"enforce","allowlistFile":%q}1`, allowlist),
 		"missing allowlist": fmt.Sprintf(`{"mode":"enforce","allowlistFile":%q}`, filepath.Join(dir, "nope")),
 		"unwritable audit":  fmt.Sprintf(`{"mode":"enforce","allowlistFile":%q,"auditLog":%q}`, allowlist, filepath.Join(dir, "nope", "audit")),
 	}
@@ -668,5 +671,46 @@ func TestEndpointAuthSchemeRejects(t *testing.T) {
 				t.Errorf("init accepted %+v", ep)
 			}
 		})
+	}
+}
+
+func TestForwardHTTPStripsProxyAuthorization(t *testing.T) {
+	seen := make(chan string, 1)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen <- r.Header.Get("Proxy-Authorization") + "|" + r.Header.Get("Authorization")
+	}))
+	defer backend.Close()
+	ts, _ := newTestProxy(t, "enforce", strings.TrimPrefix(backend.URL, "http://")+"\n", nil)
+	// Credentials in the proxy URL: the client sends them to this proxy as
+	// Proxy-Authorization on every plain-HTTP request.
+	proxyURL, _ := url.Parse(ts.URL)
+	proxyURL.User = url.UserPassword("guest", "planted")
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+	req, _ := http.NewRequest(http.MethodGet, backend.URL+"/x", nil)
+	req.Header.Set("Authorization", "Bearer for-the-origin")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	// The origin's own Authorization is third-party traffic and passes.
+	if got := <-seen; got != "|Bearer for-the-origin" {
+		t.Errorf("backend saw Proxy-Authorization|Authorization = %q, want only the origin's", got)
+	}
+}
+
+func TestIsLowerHeaderName(t *testing.T) {
+	for _, ok := range []string{"x-api-key", "authorization", "x-goog-api-key", "a", "x_key.v2", "!#$%&'*+-.^_`|~0"} {
+		if !isLowerHeaderName(ok) {
+			t.Errorf("isLowerHeaderName(%q) = false, want true", ok)
+		}
+	}
+	for _, bad := range []string{
+		"", "X-Api-Key", "x api", "x-api-key:", "x\tkey", "x\r\nset-cookie", "x\x00key",
+		"x-ké", "x(key)", "x,key", "x;key", "x/key", "x\"key", "x{key}", "x@key", "x=key", "x?key", "x[key]", "x\\key",
+	} {
+		if isLowerHeaderName(bad) {
+			t.Errorf("isLowerHeaderName(%q) = true, want false", bad)
+		}
 	}
 }

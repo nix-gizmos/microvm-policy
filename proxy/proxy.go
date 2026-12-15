@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -21,6 +22,9 @@ type Proxy struct {
 	allow     *Allowlist
 	endpoints []*Endpoint
 	audit     *slog.Logger
+	// auditLog is audit's writer, which caps the file (audit.go); nil in
+	// tests that log to a buffer.
+	auditLog  *auditLog
 	transport http.RoundTripper
 	// upstreamProxy picks the proxy the tunnel leg chains through (nil: dial
 	// direct). Production uses http.ProxyFromEnvironment, which reads the
@@ -32,6 +36,9 @@ type Proxy struct {
 	// allowHostLocal turns the host-local refusal (hostlocal.go) off. Tests
 	// only: their backends listen on loopback.
 	allowHostLocal bool
+	// upstreamProxyTLS, when set, is the TLS config (its roots) for an
+	// https:// upstream proxy; nil: the system roots. Tests inject theirs.
+	upstreamProxyTLS *tls.Config
 	// lookupIP resolves a chained target's name (nil: the default
 	// resolver). Tests inject their own.
 	lookupIP func(ctx context.Context, host string) ([]netip.Addr, error)
@@ -184,59 +191,6 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 	}()
 	_, _ = io.Copy(client, upstream)
 	_ = client.Close()
-}
-
-// dialContext opens the raw tunnel leg, chaining through the host's own
-// proxy environment when one is set, so corporate upstream proxies work.
-func (p *Proxy) dialContext(ctx context.Context, host string, port int) (net.Conn, error) {
-	addr := net.JoinHostPort(host, strconv.Itoa(port))
-	paddr := p.upstreamProxyAddr(addr)
-	if paddr == "" {
-		conn, err := p.targetDialer().DialContext(ctx, "tcp", addr)
-		if err != nil {
-			return nil, fmt.Errorf("direct: %w", err)
-		}
-		return conn, nil
-	}
-	// The upstream proxy resolves and connects: vet the target here, and
-	// dial the proxy itself unguarded — it may listen on loopback.
-	if p.chainedTargetHostLocal(ctx, host) {
-		return nil, fmt.Errorf("via upstream proxy %s: %s is %w", paddr, host, errHostLocal)
-	}
-	var d net.Dialer
-	conn, err := d.DialContext(ctx, "tcp", paddr)
-	if err != nil {
-		return nil, fmt.Errorf("upstream proxy %s: %w", paddr, err)
-	}
-	if _, err := fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", addr, addr); err != nil {
-		_ = conn.Close()
-		return nil, fmt.Errorf("upstream proxy %s: %w", paddr, err)
-	}
-	br := bufio.NewReader(conn)
-	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
-	if err != nil {
-		_ = conn.Close()
-		return nil, fmt.Errorf("upstream proxy %s: %w", paddr, err)
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		_ = conn.Close()
-		return nil, fmt.Errorf("upstream proxy %s refused CONNECT %s: %s", paddr, addr, resp.Status)
-	}
-	return &bufferedConn{Conn: conn, r: br}, nil
-}
-
-// upstreamProxyAddr is the host:port of the proxy a tunnel to addr chains
-// through, or "" to dial direct.
-func (p *Proxy) upstreamProxyAddr(addr string) string {
-	if p.upstreamProxy == nil {
-		return ""
-	}
-	proxyURL, err := p.upstreamProxy(&http.Request{URL: &url.URL{Scheme: "https", Host: addr}})
-	if err != nil || proxyURL == nil {
-		return ""
-	}
-	return proxyHostPort(proxyURL)
 }
 
 // bufferedConn keeps bytes the upstream proxy's reader buffered past its
@@ -441,9 +395,12 @@ func (p *Proxy) serveForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	for _, h := range hopHeaders {
 		out.Header.Del(h)
 	}
-	// No credential handling here: like the CONNECT tunnel, third-party
-	// traffic passes untouched — the proxy manages credentials only for the
-	// endpoints it owns.
+	// Proxy-Authorization is meant for this proxy, not the next hop: it
+	// never travels on (an upstream proxy's own comes from its URL, added
+	// by the transport). Otherwise no credential handling here: like the
+	// CONNECT tunnel, third-party traffic passes untouched — the proxy
+	// manages credentials only for the endpoints it owns.
+	out.Header.Del("Proxy-Authorization")
 	p.auditHostLocal(p.roundTrip(w, out, nil), "http", host, port, r.URL.Path)
 }
 

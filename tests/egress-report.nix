@@ -142,6 +142,21 @@ pkgs.runCommand "egress-report-test"
       exit 1
     fi
 
+    # A log that reached the proxy's size cap is not clean, even with only
+    # allowed model-API requests in it: what came after the cap is missing.
+    { cat clean.jsonl; echo '{"time":"t","level":"WARN","msg":"audit_log_capped","maxBytes":1000}'; } > capped.jsonl
+    verdict capped.jsonl 2
+    grep -q 'NOT CLEAN — 0 decision(s) .*; 2 model-API request(s) allowed' verdict.txt
+    grep -qx '  the audit log reached its cap of 1000 bytes: the decisions after it were not written' verdict.txt
+    { cat dirty.jsonl; echo '{"time":"t","level":"WARN","msg":"audit_log_capped","maxBytes":1000}'; } > capped-dirty.jsonl
+    verdict capped-dirty.jsonl 2
+    grep -q 'NOT CLEAN — 5 decision(s)' verdict.txt
+    grep -q 'reached its cap of 1000 bytes' verdict.txt
+    grep -qE '^ +2  deny connect evil\.example\.com:443$' verdict.txt
+    # A cap line not as the proxy writes it is foreign.
+    printf '%s\n' "$api" '{"msg":"audit_log_capped","maxBytes":"big"}' > capped-bad.jsonl
+    verdict capped-bad.jsonl 65
+
     # A log it cannot read is no evidence: a truncated last line (the proxy
     # killed mid-write), a blank line, another program's JSON.
     { cat clean.jsonl; printf '{"time":"t","msg":"deci'; } > truncated.jsonl
