@@ -129,6 +129,19 @@ in
         nowhere, rather than refusing it, costs one timeout at boot.
       '';
     };
+    hostLoopbackProbeRouteWait = lib.mkOption {
+      # What host-loopback-probe -w takes.
+      type = lib.types.ints.between 0 99999;
+      default = 30;
+      description = ''
+        Seconds the boot-time host-loopback check waits for a route to each
+        of its targets before it probes any. network-online.target can come
+        with one address family configured and not yet the other, and a
+        target without a route would only show that it is unreachable for
+        now. One still without a route by then fails the check as
+        INCONCLUSIVE.
+      '';
+    };
     noProxy = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ "localhost" "127.0.0.1" "::1" ];
@@ -275,13 +288,16 @@ in
     # must still keep the host's loopback out of the guest's reach (a
     # user-mode network that could map its gateway there). The platform puts
     # a listener on the host's loopback and names, in HOST_LOOPBACK_PROBE in
-    # the state file (comma-separated host:port, IPv6 in brackets), the
+    # the state file (comma-separated address:port, IPv6 in brackets), the
     # addresses under which the guest would reach it if the loopback were
     # mapped. None of them may connect: a refusal, a timeout or no route is
     # the expected outcome, and a network that drops such connections costs
-    # one timeout, as the probes run in parallel. No HOST_LOOPBACK_PROBE: the
-    # platform asks for no check (the loopback is open on purpose, or the
-    # seal covers it), and the unit does nothing.
+    # one timeout, as the probes run in parallel. Each target must have a
+    # route before any is probed (hostLoopbackProbeRouteWait): the network
+    # can be online with one address family and not yet the other, and a
+    # probe then would pass on a route that comes up a moment later. No
+    # HOST_LOOPBACK_PROBE: the platform asks for no check (the loopback is
+    # open on purpose, or the seal covers it), and the unit does nothing.
     #
     # Like the seal self-test, a target that answers, or one it cannot read,
     # FAILS this unit (exit 1) and leaves /run/host-loopback-probe-failed with
@@ -310,7 +326,7 @@ in
         fi
         rc=0
         # One target per line, no spaces: safe to word-split.
-        result=$(${hostLoopbackProbe}/bin/host-loopback-probe -t ${toString ecfg.hostLoopbackProbeTimeout} $probes 2>&1) || rc=$?
+        result=$(${hostLoopbackProbe}/bin/host-loopback-probe -t ${toString ecfg.hostLoopbackProbeTimeout} -w ${toString ecfg.hostLoopbackProbeRouteWait} $probes 2>&1) || rc=$?
         case $rc in
           0)
             echo "host-loopback-probe: verified — $(echo $probes | tr '\n' ' ')did not connect (refused or no answer within ${toString ecfg.hostLoopbackProbeTimeout}s)" ;;
@@ -324,7 +340,7 @@ in
             exit 1 ;;
           *)
             {
-              echo "host-loopback-probe: INCONCLUSIVE — HOST_LOOPBACK_PROBE in ${cfg.stateFile} could not be read, or a target could not be probed."
+              echo "host-loopback-probe: INCONCLUSIVE — HOST_LOOPBACK_PROBE in ${cfg.stateFile} could not be read, a target had no route within ${toString ecfg.hostLoopbackProbeRouteWait}s, or one could not be probed."
               echo "$result"
             } > /run/host-loopback-probe-failed
             cat /run/host-loopback-probe-failed >&2

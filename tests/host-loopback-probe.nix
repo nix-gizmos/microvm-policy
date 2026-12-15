@@ -14,7 +14,8 @@
 #   - `unreachable` boots with targets that are dropped and one that refuses:
 #     the unit passes, and in about one timeout, not one per target (the
 #     probes run in parallel); without HOST_LOOPBACK_PROBE it does nothing;
-#     a target it cannot read fails it as INCONCLUSIVE.
+#     a target it cannot read fails it as INCONCLUSIVE, and so does one it
+#     has no route to; a route that comes up while it waits is probed.
 { pkgs, lib }:
 
 let
@@ -23,6 +24,8 @@ let
     imports = [ ../modules/egress.nix ];
     microvmPolicy.stateFile = stateFile;
     microvmPolicy.stateAfter = [ ];
+    # Short, for the no-route case below.
+    microvmPolicy.egress.hostLoopbackProbeRouteWait = 4;
     # A copy rather than a link into the store, so the test can rewrite it.
     environment.etc."microvm-policy/state.env" = {
       mode = "0644";
@@ -102,5 +105,23 @@ pkgs.testers.runNixOSTest {
         unreachable.succeed("systemctl is-failed host-loopback-probe.service")
         marker = unreachable.succeed("cat /run/host-loopback-probe-failed")
         assert "host-loopback-probe: INCONCLUSIVE" in marker and "fec0::2:7000" in marker, marker
+
+    # fd00:dead::/64 has no route (an unreachable one, so that a default
+    # route does not cover it), until it is replaced by one that leads on.
+    with subtest("a target with no route fails it as INCONCLUSIVE, after the wait"):
+        unreachable.succeed("ip -6 route add unreachable fd00:dead::/64")
+        state(unreachable, "HOST_LOOPBACK_PROBE=${t4}:7001,[fd00:dead::1]:7001")
+        unreachable.succeed("systemctl is-failed host-loopback-probe.service")
+        marker = unreachable.succeed("cat /run/host-loopback-probe-failed")
+        print(marker)
+        assert "host-loopback-probe: INCONCLUSIVE" in marker, marker
+        assert "[fd00:dead::1]:7001 (no route within 4s)" in marker, marker
+
+    with subtest("a route that comes up while it waits: the target is probed, and passes"):
+        unreachable.succeed("(sleep 2; ip -6 route replace fd00:dead::/64 dev eth1) >/dev/null 2>&1 &")
+        state(unreachable, "HOST_LOOPBACK_PROBE=${t4}:7001,[fd00:dead::1]:7001")
+        unreachable.succeed("systemctl is-active host-loopback-probe.service")
+        unreachable.fail("test -e /run/host-loopback-probe-failed")
+        unreachable.succeed("ip -6 route del fd00:dead::/64 dev eth1")
   '';
 }
