@@ -293,8 +293,9 @@ nothing to withhold, and the client's own token passes as on a granted path.
 The key held on the host (`keyEnv` or `keyFile`) replaces whatever
 credential the client sent: `Authorization`, `X-Api-Key`, `Cookie` and
 `Proxy-Authorization` are stripped before it is added. `header` names where
-it goes. Any header but `authorization` carries the key as it is
-(`x-api-key`, `x-goog-api-key`, …). For `authorization`, `authScheme` picks
+it goes: a lowercase field name of RFC 7230 token characters (`a-z`, `0-9`,
+``!#$%&'*+-.^_`|~``), or the config is refused. Any header but `authorization`
+carries the key as it is (`x-api-key`, `x-goog-api-key`, …). For `authorization`, `authScheme` picks
 the form:
 
 | `authScheme` | Sent | For |

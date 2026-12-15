@@ -321,8 +321,21 @@ func parseOrigin(s string) (*url.URL, bool) {
 	return u, true
 }
 
+// isLowerHeaderName holds for an RFC 7230 token (a field name) without
+// upper-case letters: one or more of a-z, 0-9 and !#$%&'*+-.^_`|~. Anything
+// else — a space, a colon, a control character, a non-ASCII byte — would
+// make the injected header malformed or another header altogether.
 func isLowerHeaderName(h string) bool {
-	return h != "" && !strings.ContainsAny(h, " :") && h == strings.ToLower(h)
+	if h == "" {
+		return false
+	}
+	for i := range len(h) {
+		c := h[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && !strings.ContainsRune("!#$%&'*+-.^_`|~", rune(c)) {
+			return false
+		}
+	}
+	return true
 }
 
 // Authorization schemes an endpoint can send its key in.

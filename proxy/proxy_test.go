@@ -695,3 +695,19 @@ func TestForwardHTTPStripsProxyAuthorization(t *testing.T) {
 		t.Errorf("backend saw Proxy-Authorization|Authorization = %q, want only the origin's", got)
 	}
 }
+
+func TestIsLowerHeaderName(t *testing.T) {
+	for _, ok := range []string{"x-api-key", "authorization", "x-goog-api-key", "a", "x_key.v2", "!#$%&'*+-.^_`|~0"} {
+		if !isLowerHeaderName(ok) {
+			t.Errorf("isLowerHeaderName(%q) = false, want true", ok)
+		}
+	}
+	for _, bad := range []string{
+		"", "X-Api-Key", "x api", "x-api-key:", "x\tkey", "x\r\nset-cookie", "x\x00key",
+		"x-ké", "x(key)", "x,key", "x;key", "x/key", "x\"key", "x{key}", "x@key", "x=key", "x?key", "x[key]", "x\\key",
+	} {
+		if isLowerHeaderName(bad) {
+			t.Errorf("isLowerHeaderName(%q) = true, want false", bad)
+		}
+	}
+}
