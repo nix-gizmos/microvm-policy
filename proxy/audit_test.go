@@ -111,6 +111,35 @@ func TestAuditLogCapCountsExistingContent(t *testing.T) {
 	}
 }
 
+// failingWriter fails its first fail writes, then keeps what it is given.
+type failingWriter struct {
+	fail int
+	buf  strings.Builder
+}
+
+func (w *failingWriter) Write(b []byte) (int, error) {
+	if w.fail > 0 {
+		w.fail--
+		return 0, os.ErrPermission
+	}
+	return w.buf.Write(b) //nolint:wrapcheck // test double
+}
+
+func TestAuditLogCapLineRetried(t *testing.T) {
+	// The cap line's first two writes fail: it stays pending, the decision
+	// lines are dropped, and the third call writes it, once.
+	w := &failingWriter{fail: 2}
+	a := &auditLog{w: w, max: 10}
+	for range 4 {
+		if _, err := a.Write([]byte("a decision line, over the cap\n")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := strings.Count(w.buf.String(), "audit_log_capped"); got != 1 || !a.marked || a.dropped != 4 {
+		t.Errorf("log %q (cap lines %d), marked %v, dropped %d; want one cap line, marked, 4 dropped", w.buf.String(), got, a.marked, a.dropped)
+	}
+}
+
 func TestAuditLogUncapped(t *testing.T) {
 	a, err := openAuditLog("", 10)
 	if err != nil {

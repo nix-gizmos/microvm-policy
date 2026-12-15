@@ -30,9 +30,12 @@ type auditLog struct {
 	w    io.Writer
 	max  int64 // 0: no cap (stderr)
 	size int64
-	// capped is set once the cap line is written; dropped counts the
-	// decision lines refused since.
+	// capped is set once the cap is reached; dropped counts the decision
+	// lines refused since. marked is set once the cap line is written:
+	// until then each call tries it again, since egress-report's verdict
+	// reads the cap from the log alone.
 	capped  bool
+	marked  bool
 	dropped int64
 	// onDrop, when set, is called (outside the lock) on the first dropped
 	// line and every auditDropNotifyEvery after it.
@@ -57,13 +60,10 @@ func (a *auditLog) Write(b []byte) (int, error) {
 	}
 	if !a.capped {
 		a.capped = true
-		line, _ := json.Marshal(auditCapLine{
-			Time: time.Now().Format(time.RFC3339Nano), Level: "WARN",
-			Msg: "audit_log_capped", MaxBytes: a.max,
-		})
-		n, _ := a.w.Write(append(line, '\n'))
-		a.size += int64(n)
 		fmt.Fprintf(os.Stderr, "egress-proxy: the audit log reached its cap of %d bytes; further decisions are counted, not written\n", a.max)
+	}
+	if !a.marked {
+		a.writeCapLine()
 	}
 	a.dropped++
 	notify := a.onDrop != nil && (a.dropped == 1 || a.dropped%auditDropNotifyEvery == 0)
@@ -73,6 +73,23 @@ func (a *auditLog) Write(b []byte) (int, error) {
 	}
 	// Dropped on purpose: to the logger the line is written.
 	return len(b), nil
+}
+
+// writeCapLine writes the cap line; one that fails stays pending. Called
+// with the lock held.
+func (a *auditLog) writeCapLine() {
+	line, _ := json.Marshal(auditCapLine{
+		Time: time.Now().Format(time.RFC3339Nano), Level: "WARN",
+		Msg: "audit_log_capped", MaxBytes: a.max,
+	})
+	line = append(line, '\n')
+	n, err := a.w.Write(line)
+	a.size += int64(n)
+	if err == nil && n == len(line) {
+		a.marked = true
+		return
+	}
+	fmt.Fprintf(os.Stderr, "egress-proxy: could not write the audit log's cap line (%v); trying again with the next decision\n", err)
 }
 
 // auditState is the audit log's line in the usage file.
