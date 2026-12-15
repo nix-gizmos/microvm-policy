@@ -130,7 +130,8 @@ in
       '';
     };
     hostLoopbackProbeRouteWait = lib.mkOption {
-      type = lib.types.ints.unsigned;
+      # What host-loopback-probe -w takes.
+      type = lib.types.ints.between 0 99999;
       default = 30;
       description = ''
         Seconds the boot-time host-loopback check waits for a route to each
@@ -287,7 +288,7 @@ in
     # must still keep the host's loopback out of the guest's reach (a
     # user-mode network that could map its gateway there). The platform puts
     # a listener on the host's loopback and names, in HOST_LOOPBACK_PROBE in
-    # the state file (comma-separated host:port, IPv6 in brackets), the
+    # the state file (comma-separated address:port, IPv6 in brackets), the
     # addresses under which the guest would reach it if the loopback were
     # mapped. None of them may connect: a refusal, a timeout or no route is
     # the expected outcome, and a network that drops such connections costs

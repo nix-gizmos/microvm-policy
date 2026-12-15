@@ -35,7 +35,12 @@ pkgs.runCommand "host-loopback-probe-cli" { nativeBuildInputs = [ pkgs.socat ]; 
   expect 2 -t
   # Read, but not probeable: inconclusive, not a pass.
   expect 2 '[:::]:7101'
+  # Names, not addresses: not read, even one that would resolve.
   expect 2 no-such-host.invalid:7101
+  expect 2 localhost:7101
+  grep -q 'not an address:port' err || { echo "FAIL: name not refused as such: $(cat err)" >&2; fail=1; }
+  expect 2 '[localhost]:7101'
+  expect 2 1.2.3:7101
   # No route (the sandbox has only lo): inconclusive, not a pass, though a
   # probe would fail with "network unreachable". -w waits for one first.
   expect 2 -t 0.5 10.0.2.2:7101

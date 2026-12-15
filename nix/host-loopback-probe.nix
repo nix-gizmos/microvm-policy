@@ -1,4 +1,4 @@
-# host-loopback-probe [-t <seconds>] [-w <seconds>] <host:port>...
+# host-loopback-probe [-t <seconds>] [-w <seconds>] <address:port>...
 #
 # Tries a TCP connection to each target, all at once, each for at most
 # -t seconds (default 2), and reports which ones answered. The targets are
@@ -19,10 +19,10 @@
 # It fails closed: a probe passes only for a reason that means the target is
 # out of reach (refused, no route, network unreachable, no answer in time).
 # Any other failure (no route before the probe, an address it cannot use, a
-# name that does not resolve, a timeout it could not set) is inconclusive,
-# never a pass.
+# timeout it could not set) is inconclusive, never a pass.
 #
-# An IPv6 target is written in brackets: [fec0::2]:8080.
+# A target is an address, not a name; an IPv6 one is written in brackets:
+# [fec0::2]:8080.
 #
 # Exit status: 0 none answered, 1 at least one did (named on stdout),
 # 2 a target or option it cannot read, or a probe that could not be made
@@ -33,7 +33,7 @@ writeShellApplication {
   name = "host-loopback-probe";
   runtimeInputs = [ bash coreutils gnugrep iproute2 ];
   text = ''
-    usage="usage: host-loopback-probe [-t <seconds>] [-w <seconds>] <host:port>..."
+    usage="usage: host-loopback-probe [-t <seconds>] [-w <seconds>] <address:port>..."
     t=2 w=0
     while [ $# -gt 0 ]; do
       case $1 in
@@ -51,6 +51,7 @@ writeShellApplication {
       exit 2
     fi
     # Whole seconds, none allowed: look the routes up once.
+    # (egress.hostLoopbackProbeRouteWait has the same range.)
     if ! [[ "$w" =~ ^[0-9]{1,5}$ ]]; then
       echo "host-loopback-probe: -w takes a whole number of seconds, got '$w'" >&2
       exit 2
@@ -63,11 +64,13 @@ writeShellApplication {
     for target in "$@"; do
       host=''${target%:*} port=''${target##*:}
       case "$host" in "["*"]") host=''${host#[}; host=''${host%]} ;; esac
+      # An address, not a name: `ip route get` takes only addresses, and a
+      # name would make the check depend on DNS.
       if [ "$host" = "$target" ] || [ -z "$host" ] \
          || ! [[ "$port" =~ ^[0-9]{1,5}$ ]] || (( 10#$port < 1 || 10#$port > 65535 )) \
-         || [[ "$host" == *[][/\ ]* ]] \
-         || { [[ "$host" == *:* ]] && [[ "$target" != "["* ]]; }; then
-        echo "host-loopback-probe: not a host:port (port 1-65535, IPv6 in brackets): '$target'" >&2
+         || ! { [[ "$host" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] \
+                || { [[ "$target" == "["* ]] && [[ "$host" =~ ^[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*$ ]]; }; }; then
+        echo "host-loopback-probe: not an address:port (port 1-65535, IPv6 in brackets): '$target'" >&2
         exit 2
       fi
       hosts+=("$host") ports+=("$port")

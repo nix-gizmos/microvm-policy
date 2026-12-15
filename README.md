@@ -119,7 +119,7 @@ A network that is not sealed may still have to keep the host's loopback out
 of the guest's reach — a user-mode network that would otherwise map its
 gateway there. For that, the platform puts a listener on the host's loopback
 and names, in `HOST_LOOPBACK_PROBE` in the state file (comma-separated
-`host:port`, IPv6 in brackets: `10.0.2.2:41234,[fec0::2]:41234`), the
+`address:port`, IPv6 in brackets: `10.0.2.2:41234,[fec0::2]:41234`), the
 addresses under which the guest would reach it. At boot, before any login,
 `host-loopback-probe.service` waits until each target has a route, for up to
 `egress.hostLoopbackProbeRouteWait` seconds (30): the network may be online
