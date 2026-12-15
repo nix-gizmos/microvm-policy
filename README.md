@@ -61,14 +61,14 @@ needs — stays in the consumer.
 ```
 
 Set `microvmPolicy.stateFile` / `workspaceDir` / `agentHome` / `agentUser` if
-your layout differs from the defaults (`/run/microvm-state/state.env`,
+your layout differs from the defaults (`/run/microvm-policy-state/state.env`,
 `/work`, `/home/agent`, `agent`).
 
 Whoever can write the state file sets the session's policy — whether the seal
 self-test runs (`EGRESS_POLICY`), whether the workspace guard does
 (`WORKSPACE_GUARD`) — so the workload must not be able to. The default lies
 outside every share: deliver it with a read-only share mounted at
-`/run/microvm-state` (`stateAfter` defaults to that mount) or from instance
+`/run/microvm-policy-state` (`stateAfter` defaults to that mount) or from instance
 data (below). That directory is the state file's alone: the egress module
 writes its proxy env file (`proxyEnv.file`, `/run/microvm-policy/proxy.env`)
 at boot, so it may not lie there. A `stateFile` under `agentHome` or `workspaceDir` fails the

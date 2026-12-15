@@ -42,11 +42,11 @@ let
   checks = [
     {
       name = "the default is outside every share";
-      ok = default.microvmPolicy.stateFile == "/run/microvm-state/state.env" && failing default == [ ];
+      ok = default.microvmPolicy.stateFile == "/run/microvm-policy-state/state.env" && failing default == [ ];
     }
     {
       name = "the default stateAfter is the mount of the default's directory";
-      ok = default.microvmPolicy.stateAfter == [ "run-microvm\\x2dstate.mount" ];
+      ok = default.microvmPolicy.stateAfter == [ "run-microvm\\x2dpolicy\\x2dstate.mount" ];
     }
     {
       name = "the default's directory is the state file's alone";

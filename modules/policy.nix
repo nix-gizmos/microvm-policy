@@ -33,16 +33,17 @@ let
   # /home/agent2 is not under /home/agent).
   isUnder = dir: p:
     let d = segments dir; in lib.take (lib.length d) (segments p) == d;
-  # The systemd mount unit for a path, e.g. /run/microvm-state ->
-  # run-microvm\x2dstate.mount (normalised first: escapeSystemdPath refuses
-  # anything else, and the assertions below report such a path better).
+  # The systemd mount unit for a path, e.g. /run/microvm-policy-state ->
+  # run-microvm\x2dpolicy\x2dstate.mount (normalised first: escapeSystemdPath
+  # refuses anything else, and the assertions below report such a path
+  # better).
   mountUnit = p: "${utils.escapeSystemdPath ("/" + lib.concatStringsSep "/" (segments p))}.mount";
 in
 {
   options.microvmPolicy = {
     stateFile = lib.mkOption {
       type = lib.types.str;
-      default = "/run/microvm-state/state.env";
+      default = "/run/microvm-policy-state/state.env";
       description = ''
         File carrying the session's policy knobs (EGRESS_POLICY,
         EGRESS_PROXY_ADDR, EGRESS_SEAL_PROBE, HOST_LOOPBACK_PROBE,
@@ -61,7 +62,7 @@ in
     stateAfter = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ (mountUnit (dirOf cfg.stateFile)) ];
-      defaultText = lib.literalExpression ''[ "<the mount unit of stateFile's directory>" ] # run-microvm\x2dstate.mount'';
+      defaultText = lib.literalExpression ''[ "<the mount unit of stateFile's directory>" ] # run-microvm\x2dpolicy\x2dstate.mount'';
       example = [ "cloud-init.service" ];
       description = ''
         systemd units that make stateFile available. The services that read
@@ -97,7 +98,7 @@ in
     }
     {
       assertion = !(isUnder cfg.agentHome cfg.stateFile || isUnder cfg.workspaceDir cfg.stateFile);
-      message = "microvmPolicy.stateFile (${cfg.stateFile}) lies under agentHome (${cfg.agentHome}) or workspaceDir (${cfg.workspaceDir}), which the guest workload can write: it could rewrite its own policy (EGRESS_POLICY, WORKSPACE_GUARD, ...). Put it outside both: the default /run/microvm-state/state.env on a read-only share, or under /etc from instance data.";
+      message = "microvmPolicy.stateFile (${cfg.stateFile}) lies under agentHome (${cfg.agentHome}) or workspaceDir (${cfg.workspaceDir}), which the guest workload can write: it could rewrite its own policy (EGRESS_POLICY, WORKSPACE_GUARD, ...). Put it outside both: the default /run/microvm-policy-state/state.env on a read-only share, or under /etc from instance data.";
     }
     {
       # The state file's directory is a read-only share by default, and the
