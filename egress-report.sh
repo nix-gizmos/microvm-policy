@@ -23,7 +23,9 @@
 # clean, printing one line; 2 not clean, the line then the other decisions,
 # counted; 65 when a line is not a proxy decision (a truncated or foreign
 # log is no evidence of anything); 66 when there is no log. An empty log is
-# clean: the proxy saw no traffic at all.
+# clean: the proxy saw no traffic at all. A log that reached the proxy's
+# size cap (its audit_log_capped line) is not clean: what came after the cap
+# is not in it.
 #
 # Allowlist format: one domain per line, '#' starts a comment. An entry
 # matches itself and every subdomain. A leading '*.' and a ':port' suffix
@@ -263,17 +265,22 @@ def key: "\(.decision) \(.kind) \(.host)\(if .port > 0 then ":\(.port)" else "" 
 def is_decision: type == "object" and .msg == "decision"
   and (.kind | type) == "string" and (.decision | type) == "string" and (.host | type) == "string"
   and (.port | type) == "number" and (.path | type) == "string";
+def is_capped: type == "object" and .msg == "audit_log_capped" and (.maxBytes | type) == "number";
 [inputs] | to_entries | map({n: (.key + 1), j: (.value | try fromjson catch null)}) as $r
-| [$r[] | select(.j | is_decision | not) | .n] as $bad
+| [$r[] | select(.j | (is_decision or is_capped) | not) | .n] as $bad
+| [$r[] | .j | select(is_capped) | .maxBytes] as $capped
 | [$r[] | .j | select(is_decision)] as $d
 | ([$d[] | select(.kind == "api" and .decision == "allow")] | length) as $api
 | [$d[] | select((.kind == "api" and .decision == "allow") | not)] as $other
 | if ($bad | length) > 0 then
     "invalid",
     "egress verdict: INVALID — \($bad | length) line(s) are not proxy decisions (first: line \($bad[0]))"
-  elif ($other | length) > 0 then
+  elif ($other | length) > 0 or ($capped | length) > 0 then
     "dirty",
     "egress verdict: NOT CLEAN — \($other | length) decision(s) other than an allowed model-API request; \($api) model-API request(s) allowed",
+    (if ($capped | length) > 0 then
+       "  the audit log reached its cap of \($capped[0]) bytes: the decisions after it were not written"
+     else empty end),
     ($other | group_by(key) | sort_by(-length, (.[0] | key))[]
      | "  \(length | tostring | (" " * (6 - length)) + .)  \(.[0] | key)")
   else

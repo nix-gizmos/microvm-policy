@@ -165,6 +165,26 @@ spend the session's credentials and budget. `listen` decides who that is.
   then say `unix:<path>`; a QEMU guest reaches the socket through a
   `guestfwd` that runs `socat - UNIX-CONNECT:<path>`.
 
+### The audit log's size: `auditLogMaxBytes`
+
+A guest that makes refused requests forever would grow the audit log
+(`auditLog`) on the host's disk without limit. It is capped at
+`auditLogMaxBytes` (default 64 MiB, counting what the file held when the
+proxy opened it; it must be positive). Past the cap the proxy stops writing
+decision lines and writes one line saying so,
+
+```json
+{"time":"…","level":"WARN","msg":"audit_log_capped","maxBytes":67108864}
+```
+
+then counts what it drops: the usage file (`usageFile`) gains an `audit`
+object, `{"maxBytes": …, "capped": true, "dropped": N}`, refreshed on the
+first dropped line, every 1000 after it and at exit, and on exit the proxy
+says on stderr how many lines it did not write. Budgets and the usage counts
+are unaffected: they never came from the log. Logging to stderr (no
+`auditLog`) is not capped. `egress-report verdict` calls a capped log
+NOT CLEAN.
+
 ### The host's own addresses: `host_local`
 
 The proxy runs on the host, so whatever it connects to, it connects to from
@@ -396,7 +416,9 @@ endpoint (`kind: api`, `decision: allow`). An allowed tunnel counts against
 it as much as a denied one — the point is that nothing else was reached —
 and so do a denied API path, a shadow-mode `would_deny`, and a request
 refused past its budget (`over_budget`): the run did not finish within what it
-was given. So does a refused host-local destination (`host_local`).
+was given. So does a refused host-local destination (`host_local`). So does
+a log that reached its size cap (`audit_log_capped`): what came after it is
+missing, and the report says so.
 
 | Exit | Meaning | Output |
 |------|---------|--------|

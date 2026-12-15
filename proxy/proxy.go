@@ -21,6 +21,9 @@ type Proxy struct {
 	allow     *Allowlist
 	endpoints []*Endpoint
 	audit     *slog.Logger
+	// auditLog is audit's writer, which caps the file (audit.go); nil in
+	// tests that log to a buffer.
+	auditLog  *auditLog
 	transport http.RoundTripper
 	// upstreamProxy picks the proxy the tunnel leg chains through (nil: dial
 	// direct). Production uses http.ProxyFromEnvironment, which reads the

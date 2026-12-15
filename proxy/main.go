@@ -32,6 +32,10 @@ type Config struct {
 	AllowlistFile string `json:"allowlistFile"`
 	// AuditLog is the JSONL decision log path; empty logs to stderr.
 	AuditLog string `json:"auditLog"`
+	// AuditLogMaxBytes caps the AuditLog file (default 64 MiB, counting what
+	// it held before): past it, decision lines are counted, not written, after
+	// one line saying the cap was reached (audit.go). Must be positive.
+	AuditLogMaxBytes *int64 `json:"auditLogMaxBytes"`
 	// PortFile, when set, receives the bound listen address once the proxy
 	// is serving — the launcher binds us to port 0 and reads this instead of
 	// parsing logs.
@@ -179,6 +183,7 @@ func main() {
 		// the signal as before, so whoever waits on the proxy sees the same
 		// exit status.
 		_ = ln.Close()
+		p.exitReport()
 		sig, _ := s.(syscall.Signal)
 		signal.Reset(s)
 		_ = syscall.Kill(os.Getpid(), sig)
@@ -206,7 +211,7 @@ func load(path string) (*Proxy, *Config, error) {
 		endpoints = append(endpoints, ep)
 	}
 
-	auditW, err := openAuditLog(cfg.AuditLog)
+	auditW, err := openAuditLog(cfg.AuditLog, *cfg.AuditLogMaxBytes)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -218,7 +223,10 @@ func load(path string) (*Proxy, *Config, error) {
 		audit:         slog.New(slog.NewJSONHandler(auditW, nil)),
 		upstreamProxy: http.ProxyFromEnvironment,
 		usageFile:     cfg.UsageFile,
+		auditLog:      auditW,
 	}
+	// Past the cap the usage file keeps the count of dropped lines current.
+	auditW.onDrop = p.writeUsage
 	// Endpoint upstreams and plain-HTTP forwarding chain like the tunnel leg
 	// and refuse the host's own addresses like it.
 	p.transport = p.newTransport()
@@ -248,6 +256,12 @@ func readConfig(path string) (*Config, error) {
 	if cfg.Listen == "" {
 		cfg.Listen = "127.0.0.1:0"
 	}
+	if cfg.AuditLogMaxBytes == nil {
+		n := int64(defaultAuditLogMaxBytes)
+		cfg.AuditLogMaxBytes = &n
+	} else if *cfg.AuditLogMaxBytes <= 0 {
+		return nil, fmt.Errorf("%s: auditLogMaxBytes must be positive, got %d", path, *cfg.AuditLogMaxBytes)
+	}
 	return &cfg, nil
 }
 
@@ -262,18 +276,6 @@ func loadAllowlist(path string) (*Allowlist, error) {
 		return nil, fmt.Errorf("allowlist %s: %w", path, err)
 	}
 	return allow, nil
-}
-
-// openAuditLog returns stderr when no path is configured.
-func openAuditLog(path string) (*os.File, error) {
-	if path == "" {
-		return os.Stderr, nil
-	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("audit log: %w", err)
-	}
-	return f, nil
 }
 
 func (ep *Endpoint) init() error {
