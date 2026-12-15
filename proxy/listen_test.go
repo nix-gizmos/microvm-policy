@@ -134,6 +134,34 @@ func TestListenUnixReplacesStaleSocket(t *testing.T) {
 	_ = ln.Close()
 }
 
+// A socket whose probe fails for another reason than a refusal is left in
+// place: only ECONNREFUSED shows it abandoned. Here, no permission to
+// connect to it.
+func TestListenUnixKeepsSocketItCannotProbe(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root connects whatever the mode")
+	}
+	path := filepath.Join(t.TempDir(), "unprobed.sock")
+	stale, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ul, ok := stale.(*net.UnixListener); ok {
+		ul.SetUnlinkOnClose(false)
+	}
+	_ = stale.Close()
+	if err := os.Chmod(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	if ln, err := listen("unix:" + path); err == nil {
+		_ = ln.Close()
+		t.Fatal("a socket that could not be probed was replaced")
+	}
+	if _, err := os.Lstat(path); err != nil {
+		t.Errorf("the socket was removed: %v", err)
+	}
+}
+
 func TestListenTCP(t *testing.T) {
 	ln, err := listen("127.0.0.1:0")
 	if err != nil {
@@ -160,8 +188,9 @@ func TestMain(m *testing.M) {
 }
 
 // startMain runs main() with config in a child process and waits until it
-// says it is listening.
-func startMain(t *testing.T, config string) (*exec.Cmd, *syncBuf) {
+// says it is listening and ready() holds: main prints the line before it
+// writes the port file.
+func startMain(t *testing.T, config string, ready func() bool) (*exec.Cmd, *syncBuf) {
 	t.Helper()
 	cmd := exec.Command(os.Args[0], "-test.run=^$") //nolint:gosec // the test binary itself
 	cmd.Env = append(os.Environ(), "EGRESS_PROXY_TEST_CONFIG="+config)
@@ -171,7 +200,7 @@ func startMain(t *testing.T, config string) (*exec.Cmd, *syncBuf) {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(10 * time.Second)
-	for !strings.Contains(out.String(), "listening on") {
+	for !strings.Contains(out.String(), "listening on") || !ready() {
 		if time.Now().After(deadline) {
 			_ = cmd.Process.Kill()
 			t.Fatalf("the proxy did not come up: %s", out.String())
@@ -191,12 +220,13 @@ func TestMainRemovesSocketOnSignal(t *testing.T) {
 	mustWrite(t, config, fmt.Sprintf(`{"listen":"unix:%s","mode":"enforce","allowlistFile":%q,"portFile":%q,"auditLog":%q}`,
 		sock, allowlist, portFile, filepath.Join(dir, "audit.jsonl")))
 
-	cmd, out := startMain(t, config)
+	want := "unix:" + sock + "\n"
+	cmd, out := startMain(t, config, func() bool {
+		raw, _ := os.ReadFile(portFile)
+		return string(raw) == want
+	})
 	if !strings.Contains(out.String(), "listening on unix:"+sock+" (mode=enforce)") {
 		t.Errorf("startup line = %q, want the socket named", out.String())
-	}
-	if raw, _ := os.ReadFile(portFile); string(raw) != "unix:"+sock+"\n" {
-		t.Errorf("portFile = %q, want unix:%s", raw, sock)
 	}
 	if _, err := os.Lstat(sock); err != nil {
 		t.Fatalf("no socket while serving: %v", err)
