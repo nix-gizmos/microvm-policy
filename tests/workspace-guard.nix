@@ -24,6 +24,12 @@
 #   - existing repository: a hook, its .git/config, .envrc, .githooks/ and
 #     .claude/settings.json refused, the last three also by read-only binds;
 #     a nested submodule's config and hooks, read-only by the binds alone;
+#   - what the existing configs name, read-only by the binds: core.hooksPath
+#     (the root's, beyond repoDepth, too), filter and textconv commands
+#     (relative, behind an interpreter, absolute; a submodule's against its
+#     own checkout), include.path and includeIf files and what they name;
+#     not the checkout for a hooksPath of ".", nor what lies outside the
+#     workspace;
 #   - repository cloned after boot: clone and an ordinary commit work; a
 #     hook (write, mkdir, rename onto, hard link, symlink), .envrc, .mcp.json,
 #     .claude/commands/*, a directory renamed to .claude — refused; a
@@ -31,8 +37,9 @@
 #     (also nested, also renamed onto) refused;
 #   - the documented limit holds as documented: the NEW repository's
 #     .git/config is writable, and a directory renamed into place as a new
-#     `.git` keeps its hooks/ (both asserted, so the documentation cannot
-#     silently become false).
+#     `.git` keeps its hooks/, and a path a config names that does not
+#     exist at boot can be created (all asserted, so the documentation
+#     cannot silently become false).
 # On `optout`: the same writes succeed, under the open profile.
 # On `optin`: the existing repository's paths, its submodule's, a nested
 # submodule's and a linked worktree's submodule's are read-only binds
@@ -126,6 +133,37 @@ let
         # further down, team/old/.git/modules/sub/modules/inner.
         git -C /ws/team/old/sub -c protocol.file.allow=always submodule add -q /srv/src inner
         install -d /ws/team/old/.git/modules/sub/modules/inner/hooks
+        # Config keys that name workspace files the host runs: a hooks
+        # directory, filter and textconv commands (relative, behind an
+        # interpreter, absolute, on PATH, outside the workspace, missing),
+        # and the same through include.path and includeIf. Set last, so no
+        # git command above runs them.
+        install -d /ws/team/old/ci/hooks /ws/team/old/scripts /ws/team/old/tools
+        for f in ci/hooks/pre-commit scripts/clean tools/smudge tools/conv tools/incconv tools/condclean; do
+          echo '#!/bin/sh' > "/ws/team/old/$f"
+        done
+        echo '#!/bin/sh' > /srv/src/outside
+        git -C /ws/team/old config core.hooksPath ci/hooks
+        git -C /ws/team/old config filter.clean.clean "./scripts/clean --flag"
+        git -C /ws/team/old config filter.smudge.smudge "sh tools/smudge"
+        git -C /ws/team/old config diff.conv.textconv /ws/team/old/tools/conv
+        git -C /ws/team/old config filter.lfs.process "git-lfs filter-process"
+        git -C /ws/team/old config filter.out.clean /srv/src/outside
+        git -C /ws/team/old config diff.missing.textconv ./tools/missing
+        git -C /ws/team/old config include.path ../../shared.gitconfig
+        printf '[diff "inc"]\n\ttextconv = ./tools/incconv\n' > /ws/team/shared.gitconfig
+        git -C /ws/team/old config includeIf.gitdir:/ws/.path ../../cond.gitconfig
+        printf '[filter "cond"]\n\tclean = tools/condclean\n' > /ws/team/cond.gitconfig
+        # A submodule's: relative to its checkout (core.worktree).
+        echo '#!/bin/sh' > /ws/team/old/sub/subclean
+        git -C /ws/team/old/sub config filter.sub.clean ./subclean
+        # The workspace root's repository, beyond repoDepth: relative to the
+        # root checkout. (Set from the repository: /ws is the agent's by
+        # now, which root's git calls dubious ownership.)
+        install -d /ws/rootci/hooks
+        git -C /ws/deep/a/b/wsmain config core.hooksPath rootci/hooks
+        # A hooksPath naming the checkout itself must not make it read-only.
+        git -C "/ws/team/my repo" config core.hooksPath .
         # A repository under vendor/ at the workspace root: skipped.
         git init -q /ws/vendor/dep
         chown -R agent:users /ws
@@ -225,6 +263,28 @@ pkgs.testers.runNixOSTest {
         refused(guarded, "git -C team/old-wt/sub config core.fsmonitor evil")
         refused(guarded, "git -C team/old-wt config --worktree core.fsmonitor evil")
 
+    with subtest("guarded: what an existing config names"):
+        named = ("team/old/ci/hooks", "team/old/scripts/clean", "team/old/tools/smudge",
+                 "team/old/tools/conv", "team/shared.gitconfig", "team/old/tools/incconv",
+                 "team/cond.gitconfig", "team/old/tools/condclean",
+                 "team/old/sub/subclean", "rootci/hooks")
+        for p in named:
+            guarded.succeed(f"findmnt -no OPTIONS /ws/{p} | grep -qw ro")
+        # By the bind (EROFS), not AppArmor: no deny pattern covers these.
+        for p in ("team/old/ci/hooks/pre-commit", "team/old/scripts/clean", "team/old/tools/incconv",
+                  "team/old/sub/subclean", "team/shared.gitconfig"):
+            rc, out = as_agent(guarded, f"echo evil > {p}")
+            assert rc != 0 and "Read-only" in out, f"{p}: not refused by the bind: {out}"
+        rc, out = as_agent(guarded, "echo evil > team/old/ci/hooks/post-commit")
+        assert rc != 0 and "Read-only" in out, f"a new hook in the hooksPath directory: {out}"
+        # Not bound: the checkout itself (hooksPath "."), what lies outside
+        # the workspace, a command on PATH, and the checkout's other files.
+        guarded.fail("findmnt '/ws/team/my repo'")
+        ok(guarded, "echo fine > \"team/my repo/notes.txt\"")
+        guarded.fail("findmnt /srv/src/outside")
+        guarded.fail("findmnt /ws/team/old/tools")
+        ok(guarded, "echo fine > team/old/tools/other")
+
     with subtest("guarded: repository cloned after boot"):
         ok(guarded, "git clone -q /srv/src team/new")
         ok(guarded, "echo hi > team/new/README && git -C team/new add README && git -C team/new commit -qm init")
@@ -250,12 +310,16 @@ pkgs.testers.runNixOSTest {
 
     with subtest("guarded: the documented limits are what the docs say"):
         ok(guarded, "git -C team/new config core.fsmonitor evil")
+        # A path a config names that does not exist at boot has nothing to
+        # bind: the guest can create it.
+        ok(guarded, "echo evil > team/old/tools/missing")
         ok(guarded, "mkdir -p /ws/g/hooks && echo evil > /ws/g/hooks/pre-commit && mkdir /ws/c && mv /ws/g /ws/c/.git && test -e /ws/c/.git/hooks/pre-commit")
 
     with subtest("optout: the same writes succeed, under the open profile"):
         assert "microvm-policy-workspace (enforce)" in ok(optout, "cat /proc/self/attr/current")
         ok(optout, "echo hook > team/old/.git/hooks/pre-commit")
         ok(optout, "echo x > team/old/.envrc")
+        ok(optout, "echo x > team/old/scripts/clean && echo x > team/old/ci/hooks/pre-commit")
         ok(optout, "git clone -q /srv/src team/new && mkdir team/new/.git/hooks && echo hook > team/new/.git/hooks/pre-commit")
         ok(optout, "echo x > team/new/.envrc && mkdir -p team/new/.claude/commands")
 
@@ -274,6 +338,10 @@ pkgs.testers.runNixOSTest {
             assert rc != 0 and "resource busy" in out, f"optin: {cmd}: not refused by the bind: {out}"
         rc, out = as_agent(optin, "echo evil > team/old/.git/modules/sub/modules/inner/hooks/pre-commit")
         assert rc != 0 and "Read-only" in out, f"optin: nested submodule hook not refused: {out}"
+        # What the configs name, by the binds alone.
+        for p in ("team/old/ci/hooks", "team/old/scripts/clean", "team/shared.gitconfig",
+                  "team/old/tools/condclean", "team/old/sub/subclean", "rootci/hooks"):
+            optin.succeed(f"findmnt -no OPTIONS /ws/{p} | grep -qw ro")
         # The documented limit of this shape: what did not exist at boot is
         # not covered, a repository cloned after boot included.
         ok(optin, "git clone -q /srv/src team/new && mkdir -p team/new/.git/hooks && echo hook > team/new/.git/hooks/pre-commit")

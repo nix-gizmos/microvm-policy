@@ -116,8 +116,33 @@ repositories, submodules (their git dirs under `.git/modules`, and under
 `.git/worktrees/<wt>/modules` for a linked worktree; their hooks also when
 initialised after boot), per-worktree config,
 a submodule named `objects`, a workspace root that is itself a linked worktree,
-names with spaces and glob characters, guarded and opted out, and the two documented
-limits.
+names with spaces and glob characters, what an existing config names (below),
+guarded and opted out, and the documented limits.
+
+A read-only `.git/config` can still point the host at workspace files the
+guest edits. So at boot the guard reads every git config it binds (a
+repository's, a submodule's, a linked worktree's `config.worktree`) and binds
+what these keys name inside the workspace too:
+
+- `core.hooksPath` — the hooks directory (never a checkout itself: a
+  `hooksPath` of `.` is left alone);
+- `filter.<x>.clean`, `.smudge`, `.process` and `diff.<x>.textconv` — the
+  command's executable: the first word with a `/` in it (`./scripts/clean
+  --flag`, `sh tools/smudge`, `/abs/conv`; a bare `git-lfs` is looked up on
+  `PATH` and not the workspace's);
+- `include.path` and `includeIf.<cond>.path` — the included file, whatever the
+  condition, and what it names in turn.
+
+Relative paths are resolved against the checkout the config belongs to
+(`core.worktree`, the parent of `.git`, a linked worktree's `gitdir`) and the
+one whose scan reached it; include paths against the file that names them.
+The limits: a named path that does not exist at boot has nothing to bind,
+so the guest can create it (and the host then runs it); a path reached through
+a symlink is bound at its target, and the link itself can be re-pointed if its
+directory is writable; only the first word with a `/` of a command is
+guarded, not the scripts that one runs in turn; and the host's own git config
+(`~/.gitconfig`, `/etc/gitconfig`) is the host's affair. The AppArmor layer
+does not add rules for these paths: they are binds, at boot.
 
 The state file's keys are the same either way. The boot-time seal self-test needs
 two controls: the proxy must answer (positive), and every seal probe — an
