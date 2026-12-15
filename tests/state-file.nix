@@ -25,6 +25,9 @@ let
   failing = config: map (a: a.message)
     (lib.filter (a: !a.assertion && lib.hasPrefix "microvmPolicy.stateFile" a.message) config.assertions);
 
+  # And the one that keeps the proxy env file out of its directory.
+  failingEnv = config: lib.filter (a: !a.assertion && lib.hasPrefix "microvmPolicy.proxyEnv.file" a.message) config.assertions;
+
   refused = name: stateFile: extra: {
     name = "refused: ${name} (${stateFile})";
     ok = failing (eval { imports = [ extra ]; microvmPolicy.stateFile = stateFile; }) != [ ];
@@ -39,11 +42,23 @@ let
   checks = [
     {
       name = "the default is outside every share";
-      ok = default.microvmPolicy.stateFile == "/run/microvm-policy/state.env" && failing default == [ ];
+      ok = default.microvmPolicy.stateFile == "/run/microvm-state/state.env" && failing default == [ ];
     }
     {
       name = "the default stateAfter is the mount of the default's directory";
-      ok = default.microvmPolicy.stateAfter == [ "run-microvm\\x2dpolicy.mount" ];
+      ok = default.microvmPolicy.stateAfter == [ "run-microvm\\x2dstate.mount" ];
+    }
+    {
+      name = "the default's directory is the state file's alone";
+      ok = failingEnv default == [ ];
+    }
+    {
+      name = "refused: the proxy env file in the state file's directory (/run/microvm-policy/state.env)";
+      ok = failingEnv (eval { microvmPolicy.stateFile = "/run/microvm-policy/state.env"; }) != [ ];
+    }
+    {
+      name = "accepted: the proxy env file moved out of it";
+      ok = failingEnv (eval { microvmPolicy.stateFile = "/run/microvm-policy/state.env"; microvmPolicy.proxyEnv.file = "/run/microvm-proxy/proxy.env"; }) == [ ];
     }
     (refused "the old default, in the agent home" "/home/agent/.microvm-env" { })
     (refused "in the workspace" "/work/.microvm-env" { })

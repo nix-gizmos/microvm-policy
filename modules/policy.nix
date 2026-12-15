@@ -33,8 +33,8 @@ let
   # /home/agent2 is not under /home/agent).
   isUnder = dir: p:
     let d = segments dir; in lib.take (lib.length d) (segments p) == d;
-  # The systemd mount unit for a path, e.g. /run/microvm-policy ->
-  # run-microvm\x2dpolicy.mount (normalised first: escapeSystemdPath refuses
+  # The systemd mount unit for a path, e.g. /run/microvm-state ->
+  # run-microvm\x2dstate.mount (normalised first: escapeSystemdPath refuses
   # anything else, and the assertions below report such a path better).
   mountUnit = p: "${utils.escapeSystemdPath ("/" + lib.concatStringsSep "/" (segments p))}.mount";
 in
@@ -42,7 +42,7 @@ in
   options.microvmPolicy = {
     stateFile = lib.mkOption {
       type = lib.types.str;
-      default = "/run/microvm-policy/state.env";
+      default = "/run/microvm-state/state.env";
       description = ''
         File carrying the session's policy knobs (EGRESS_POLICY,
         EGRESS_PROXY_ADDR, EGRESS_SEAL_PROBE, HOST_LOOPBACK_PROBE,
@@ -53,13 +53,15 @@ in
         workload. The default lies outside every share, and a stateFile under
         agentHome or workspaceDir is refused at evaluation: the workload can
         write both. Deliver it with a read-only share mounted at its
-        directory, or with a unit that writes it (named in stateAfter).
+        directory, or with a unit that writes it (named in stateAfter). That
+        directory holds nothing the guest writes: proxyEnv.file may not lie
+        in it.
       '';
     };
     stateAfter = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ (mountUnit (dirOf cfg.stateFile)) ];
-      defaultText = lib.literalExpression ''[ "<the mount unit of stateFile's directory>" ] # run-microvm\x2dpolicy.mount'';
+      defaultText = lib.literalExpression ''[ "<the mount unit of stateFile's directory>" ] # run-microvm\x2dstate.mount'';
       example = [ "cloud-init.service" ];
       description = ''
         systemd units that make stateFile available. The services that read
@@ -95,7 +97,13 @@ in
     }
     {
       assertion = !(isUnder cfg.agentHome cfg.stateFile || isUnder cfg.workspaceDir cfg.stateFile);
-      message = "microvmPolicy.stateFile (${cfg.stateFile}) lies under agentHome (${cfg.agentHome}) or workspaceDir (${cfg.workspaceDir}), which the guest workload can write: it could rewrite its own policy (EGRESS_POLICY, WORKSPACE_GUARD, ...). Put it outside both: the default /run/microvm-policy/state.env on a read-only share, or under /etc from instance data.";
+      message = "microvmPolicy.stateFile (${cfg.stateFile}) lies under agentHome (${cfg.agentHome}) or workspaceDir (${cfg.workspaceDir}), which the guest workload can write: it could rewrite its own policy (EGRESS_POLICY, WORKSPACE_GUARD, ...). Put it outside both: the default /run/microvm-state/state.env on a read-only share, or under /etc from instance data.";
+    }
+    {
+      # The state file's directory is a read-only share by default, and the
+      # proxy env file is written at boot (egress.nix).
+      assertion = !(cfg ? proxyEnv) || !(isUnder (dirOf cfg.stateFile) cfg.proxyEnv.file);
+      message = "microvmPolicy.proxyEnv.file (${cfg.proxyEnv.file or ""}) lies in the directory of microvmPolicy.stateFile (${dirOf cfg.stateFile}), which is delivered read-only: the proxy env file could not be written there. Keep the state file's directory for the state file alone.";
     }
   ];
 }
