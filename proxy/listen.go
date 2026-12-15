@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"net"
 	"os"
+	"os/signal"
 	"strings"
 	"syscall"
 	"time"
@@ -84,4 +85,18 @@ func listenAddr(ln net.Listener) string {
 		return unixPrefix + ln.Addr().String()
 	}
 	return ln.Addr().String()
+}
+
+// notifyStop delivers the signals that end the proxy (SIGTERM, SIGINT,
+// SIGHUP) to the returned channel, so it can close its listener first. A
+// signal ignored at startup (nohup's SIGHUP) stays ignored: Notify would
+// otherwise make it fatal.
+func notifyStop() chan os.Signal {
+	stop := make(chan os.Signal, 1)
+	for _, s := range []os.Signal{syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP} {
+		if !signal.Ignored(s) {
+			signal.Notify(stop, s)
+		}
+	}
+	return stop
 }

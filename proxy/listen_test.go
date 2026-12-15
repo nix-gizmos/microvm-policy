@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -213,5 +214,18 @@ func TestMainRemovesSocketOnSignal(t *testing.T) {
 	}
 	if _, err := os.Lstat(sock); !os.IsNotExist(err) {
 		t.Errorf("socket left behind after SIGTERM: %v", err)
+	}
+}
+
+func TestNotifyStopKeepsIgnoredSignalsIgnored(t *testing.T) {
+	signal.Ignore(syscall.SIGHUP)
+	defer signal.Reset(syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT)
+	stop := notifyStop()
+	defer signal.Stop(stop)
+	if !signal.Ignored(syscall.SIGHUP) {
+		t.Error("SIGHUP, ignored at startup, is no longer ignored")
+	}
+	if signal.Ignored(syscall.SIGTERM) {
+		t.Error("SIGTERM is ignored")
 	}
 }

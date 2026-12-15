@@ -155,8 +155,7 @@ func main() {
 	}
 	// Before the listener: a signal from now on closes it, which removes a
 	// Unix socket.
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+	stop := notifyStop()
 	ln, err := listen(cfg.Listen)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "egress-proxy:", err)
