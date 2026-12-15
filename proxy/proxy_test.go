@@ -476,7 +476,7 @@ func TestLoadFiles(t *testing.T) {
 
 	t.Run("audit log goes to the configured file", func(t *testing.T) {
 		auditLog := filepath.Join(dir, "audit.jsonl")
-		mustWrite(t, config, fmt.Sprintf(`{"mode":"enforce","allowlistFile":%q,"auditLog":%q}`, allowlist, auditLog))
+		mustWrite(t, config, fmt.Sprintf(`{"mode":"enforce","allowlistFile":%q,"auditLog":%q}`+"\n\n", allowlist, auditLog))
 		p, cfg, err := load(config)
 		if err != nil {
 			t.Fatal(err)
@@ -497,6 +497,9 @@ func TestLoadFiles(t *testing.T) {
 	failures := map[string]string{
 		"missing config":    "",
 		"unknown field":     fmt.Sprintf(`{"mode":"enforce","allowlistFile":%q,"typo":1}`, allowlist),
+		"trailing object":   fmt.Sprintf(`{"mode":"enforce","allowlistFile":%q} {"mode":"log"}`, allowlist),
+		"trailing garbage":  fmt.Sprintf(`{"mode":"enforce","allowlistFile":%q}\n]`, allowlist),
+		"trailing value":    fmt.Sprintf(`{"mode":"enforce","allowlistFile":%q}1`, allowlist),
 		"missing allowlist": fmt.Sprintf(`{"mode":"enforce","allowlistFile":%q}`, filepath.Join(dir, "nope")),
 		"unwritable audit":  fmt.Sprintf(`{"mode":"enforce","allowlistFile":%q,"auditLog":%q}`, allowlist, filepath.Join(dir, "nope", "audit")),
 	}

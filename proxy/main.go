@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -248,10 +251,15 @@ func readConfig(path string) (*Config, error) {
 		return nil, fmt.Errorf("config: %w", err)
 	}
 	var cfg Config
-	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields() // a typoed field must not silently no-op
 	if err := dec.Decode(&cfg); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	// One JSON value and nothing after it: a second object (two configs
+	// concatenated, a merge gone wrong) would otherwise be ignored.
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("%s: data after the config's JSON object", path)
 	}
 	if cfg.Mode != "enforce" && cfg.Mode != "log" {
 		return nil, fmt.Errorf("%s: mode must be \"enforce\" or \"log\", got %q", path, cfg.Mode)
